@@ -1,0 +1,1159 @@
+#!/bin/bash
+# Copyright (c) Ihor July
+# SPDX-License-Identifier: MIT
+# Licensed under the MIT License.
+# https://apptrustpreview.com
+#
+# App Trust Preview external inspection helper.
+#
+# Invoked by the com.apptrustpreview.scripts XPC service via NSUserUnixTask, so
+# it runs OUTSIDE the App Sandbox and with the responsible app's (App Trust
+# Preview's) privacy authorizations. It accepts these commands:
+#
+#   AppTrustPreviewInspect inspect      /path/to/App.app|tool|file.pkg|file.dmg
+#       Notarization / Gatekeeper assessment (spctl) plus strict app-bundle
+#       seal verification for .app targets. Needs no special permissions.
+#
+#   AppTrustPreviewInspect strict-bundle-seal  /path/to/App.app
+#       Strict app-bundle resource seal verification only. This intentionally
+#       does not run Gatekeeper assessment, so callers can keep notarization
+#       checks disabled while still validating the signed resource seal.
+#
+#   AppTrustPreviewInspect permissions  /path/to/App.app
+#       Reads the per-user and system TCC privacy databases and reports the
+#       saved decisions that belong to the inspected app. Reading those
+#       databases requires the user to have granted App Trust Preview Full Disk
+#       Access (the script inherits that authorization).
+#
+#   AppTrustPreviewInspect extract-dmg-app  /path/to/file.dmg  /path/to/app/tmp
+#       Mounts a disk image read-only, copies the first top-level .app bundle to
+#       the app container's temporary directory, then detaches the image. This
+#       lets the sandboxed app inspect the copied .app as if it had been opened
+#       directly.
+#
+#   AppTrustPreviewInspect cleanup-dmg-extractions  /path/to/app/tmp
+#       Detaches any disk images mounted below the app temp extraction directory
+#       and removes stale extracted files left by a previous interrupted scan.
+#
+#   AppTrustPreviewInspect open-main-app  /path/to/target
+#       Opens the fixed /Applications/App Trust Preview.app bundle with the
+#       selected target. The command does not accept an app path and refuses to
+#       run if the fixed bundle is missing or has the wrong bundle identifier.
+#
+# Output is a line-based ATP_SECTION / key=value stream consumed by
+# ATPInspectorOutputParser. Input targets are read-only; the DMG extraction
+# command only writes a copied app bundle into the caller-provided temp folder.
+# Nothing is uploaded or changed in place.
+
+set -u
+set -o pipefail
+
+readonly SCRIPT_NAME="AppTrustPreviewInspect"
+readonly SCRIPT_VERSION="9"
+readonly SPCTL_PATH="/usr/sbin/spctl"
+readonly CODESIGN_PATH="/usr/bin/codesign"
+readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
+readonly XAR_PATH="/usr/bin/xar"
+readonly HDIUTIL_PATH="/usr/bin/hdiutil"
+readonly DITTO_PATH="/usr/bin/ditto"
+readonly FIND_PATH="/usr/bin/find"
+readonly OPEN_PATH="/usr/bin/open"
+readonly SORT_PATH="/usr/bin/sort"
+readonly MKTEMP_PATH="/usr/bin/mktemp"
+readonly HEAD_PATH="/usr/bin/head"
+readonly MKDIR_PATH="/bin/mkdir"
+readonly RM_PATH="/bin/rm"
+readonly SQLITE3_PATH="/usr/bin/sqlite3"
+readonly PLISTBUDDY_PATH="/usr/libexec/PlistBuddy"
+readonly BASE64_PATH="/usr/bin/base64"
+readonly AWK_PATH="/usr/bin/awk"
+readonly SED_PATH="/usr/bin/sed"
+readonly TR_PATH="/usr/bin/tr"
+readonly GREP_PATH="/usr/bin/grep"
+readonly WC_PATH="/usr/bin/wc"
+readonly SQLITE_SEPARATOR=$'\037'
+readonly MAX_PACKAGE_PAYLOAD_FILES=5000
+readonly MAX_PACKAGE_SCRIPT_BYTES=131072
+
+readonly SYSTEM_TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
+readonly USER_TCC_DB="${HOME}/Library/Application Support/com.apple.TCC/TCC.db"
+readonly MAIN_APP_PATH="/Applications/App Trust Preview.app"
+readonly MAIN_APP_BUNDLE_ID="com.apptrustpreview.app"
+
+print_kv() {
+    printf '%s=%s\n' "$1" "$2"
+}
+
+print_section() {
+    printf 'ATP_SECTION=%s\n' "$1"
+}
+
+escape_value() {
+    printf '%s' "${1:-}" | "$AWK_PATH" '
+        BEGIN { ORS = "" }
+        {
+            if (NR > 1) printf "\\n"
+            gsub(/\\/, "\\\\")
+            gsub(/=/, "\\=")
+            gsub(/\r/, "\\r")
+            gsub(/\t/, "\\t")
+            printf "%s", $0
+        }
+    '
+}
+
+base64_value() {
+    printf '%s' "${1:-}" | "$BASE64_PATH" | "$TR_PATH" -d '\n'
+}
+
+sql_quote_literal() {
+    printf '%s' "${1:-}" | "$SED_PATH" "s/'/''/g"
+}
+
+trim_whitespace() {
+    printf '%s' "${1:-}" | "$SED_PATH" 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+print_error_and_exit() {
+    print_section "error"
+    print_kv "error" "$(escape_value "$1")"
+    if [ "${2:-}" != "" ]; then
+        print_kv "path" "$(escape_value "$2")"
+    fi
+    exit "${3:-2}"
+}
+
+command_exists() {
+    [ -x "$1" ]
+}
+
+validate_common_tools() {
+    command_exists "$PLISTBUDDY_PATH" || print_error_and_exit "PlistBuddy not found" "$PLISTBUDDY_PATH" 3
+    command_exists "$BASE64_PATH" || print_error_and_exit "base64 not found" "$BASE64_PATH" 3
+    command_exists "$AWK_PATH" || print_error_and_exit "awk not found" "$AWK_PATH" 3
+    command_exists "$SED_PATH" || print_error_and_exit "sed not found" "$SED_PATH" 3
+    command_exists "$TR_PATH" || print_error_and_exit "tr not found" "$TR_PATH" 3
+    command_exists "$GREP_PATH" || print_error_and_exit "grep not found" "$GREP_PATH" 3
+}
+
+canonical_app_path() {
+    cd "$1" 2>/dev/null && pwd -P
+}
+
+canonical_target_path() {
+    TARGET_PATH="$1"
+    if [ -d "$TARGET_PATH" ]; then
+        canonical_app_path "$TARGET_PATH"
+        return
+    fi
+
+    TARGET_DIR="${TARGET_PATH%/*}"
+    TARGET_BASE="${TARGET_PATH##*/}"
+    if [ "$TARGET_DIR" = "$TARGET_PATH" ]; then
+        TARGET_DIR="."
+    fi
+
+    RESOLVED_DIR=$(cd "$TARGET_DIR" 2>/dev/null && pwd -P) || return
+    printf '%s/%s\n' "$RESOLVED_DIR" "$TARGET_BASE"
+}
+
+extract_bundle_id() {
+    "$PLISTBUDDY_PATH" -c "Print :CFBundleIdentifier" "$1" 2>/dev/null || true
+}
+
+extract_bundle_executable() {
+    "$PLISTBUDDY_PATH" -c "Print :CFBundleExecutable" "$1" 2>/dev/null || true
+}
+
+print_usage_error() {
+    print_section "error"
+    print_kv "error" "Expected: <inspect|strict-bundle-seal|permissions|open-main-app> /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, or cleanup-dmg-extractions /path/to/app/tmp"
+    print_kv "usage" "$SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg"
+    exit 2
+}
+
+# Resolves CANONICAL_APP_PATH, BUNDLE_ID, EXECUTABLE_PATH from the app path in
+# $1. Exits with an error section on failure. Shared by both commands.
+resolve_app_identity() {
+    APP_PATH="$1"
+
+    if [ ! -d "$APP_PATH" ]; then
+        print_error_and_exit "Path is not a directory" "$APP_PATH" 2
+    fi
+
+    case "$APP_PATH" in
+    *.app) ;;
+    *) print_error_and_exit "Path is not an app bundle" "$APP_PATH" 2 ;;
+    esac
+
+    CANONICAL_APP_PATH=$(canonical_app_path "$APP_PATH")
+    if [ -z "$CANONICAL_APP_PATH" ]; then
+        print_error_and_exit "Could not resolve app bundle path" "$APP_PATH" 2
+    fi
+
+    INFO_PLIST="$CANONICAL_APP_PATH/Contents/Info.plist"
+    if [ ! -f "$INFO_PLIST" ]; then
+        print_error_and_exit "Info.plist not found" "$CANONICAL_APP_PATH" 2
+    fi
+
+    BUNDLE_ID=$(trim_whitespace "$(extract_bundle_id "$INFO_PLIST")")
+
+    EXECUTABLE_NAME=$(trim_whitespace "$(extract_bundle_executable "$INFO_PLIST")")
+    EXECUTABLE_PATH=""
+    if [ -n "$EXECUTABLE_NAME" ] && [ -f "$CANONICAL_APP_PATH/Contents/MacOS/$EXECUTABLE_NAME" ]; then
+        EXECUTABLE_PATH="$CANONICAL_APP_PATH/Contents/MacOS/$EXECUTABLE_NAME"
+    fi
+}
+
+print_app_section() {
+    print_section "app"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "path" "$(escape_value "$CANONICAL_APP_PATH")"
+    print_kv "bundle_id" "$(escape_value "$BUNDLE_ID")"
+    print_kv "executable_path" "$(escape_value "$EXECUTABLE_PATH")"
+}
+
+resolve_target_identity() {
+    TARGET_PATH="$1"
+
+    if [ ! -e "$TARGET_PATH" ]; then
+        print_error_and_exit "Path does not exist" "$TARGET_PATH" 2
+    fi
+
+    CANONICAL_TARGET_PATH=$(canonical_target_path "$TARGET_PATH")
+    if [ -z "$CANONICAL_TARGET_PATH" ]; then
+        print_error_and_exit "Could not resolve target path" "$TARGET_PATH" 2
+    fi
+
+    BUNDLE_ID=""
+    EXECUTABLE_PATH=""
+    TARGET_KIND="executable"
+    SPCTL_TYPE="execute"
+
+    case "$CANONICAL_TARGET_PATH" in
+    *.app)
+        if [ ! -d "$CANONICAL_TARGET_PATH" ]; then
+            print_error_and_exit "App target is not a directory" "$CANONICAL_TARGET_PATH" 2
+        fi
+        INFO_PLIST="$CANONICAL_TARGET_PATH/Contents/Info.plist"
+        if [ -f "$INFO_PLIST" ]; then
+            BUNDLE_ID=$(trim_whitespace "$(extract_bundle_id "$INFO_PLIST")")
+            EXECUTABLE_NAME=$(trim_whitespace "$(extract_bundle_executable "$INFO_PLIST")")
+            if [ -n "$EXECUTABLE_NAME" ] && [ -f "$CANONICAL_TARGET_PATH/Contents/MacOS/$EXECUTABLE_NAME" ]; then
+                EXECUTABLE_PATH="$CANONICAL_TARGET_PATH/Contents/MacOS/$EXECUTABLE_NAME"
+            fi
+        fi
+        TARGET_KIND="app"
+        SPCTL_TYPE="execute"
+        ;;
+    *.pkg)
+        TARGET_KIND="pkg"
+        SPCTL_TYPE="install"
+        ;;
+    *.dmg)
+        TARGET_KIND="dmg"
+        SPCTL_TYPE="open"
+        ;;
+    *)
+        if [ -d "$CANONICAL_TARGET_PATH" ]; then
+            print_error_and_exit "Path is not a supported target" "$CANONICAL_TARGET_PATH" 2
+        fi
+        TARGET_KIND="executable"
+        SPCTL_TYPE="execute"
+        ;;
+    esac
+}
+
+print_target_section() {
+    print_section "app"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "path" "$(escape_value "$CANONICAL_TARGET_PATH")"
+    print_kv "bundle_id" "$(escape_value "$BUNDLE_ID")"
+    print_kv "executable_path" "$(escape_value "$EXECUTABLE_PATH")"
+    print_kv "target_kind" "$(escape_value "$TARGET_KIND")"
+    print_kv "spctl_type" "$(escape_value "$SPCTL_TYPE")"
+}
+
+print_dmg_extract_result() {
+    print_section "dmg_extract"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    print_kv "app_count" "${3:-0}"
+    if [ "${4:-}" != "" ]; then
+        print_kv "app_path" "$(escape_value "$4")"
+    fi
+}
+
+print_dmg_extract_error_and_exit() {
+    print_dmg_extract_result "error" "$1" "${2:-0}" "${3:-}"
+    exit "${4:-2}"
+}
+
+top_level_app_bundle_paths() {
+    SEARCH_ROOT="$1"
+    "$FIND_PATH" "$SEARCH_ROOT" -type d -name "*.app" -prune -print 2>/dev/null | "$SORT_PATH"
+}
+
+path_is_inside_or_equal() {
+    CANDIDATE_PATH="$1"
+    ROOT_PATH="$2"
+    if [ "$CANDIDATE_PATH" = "$ROOT_PATH" ]; then
+        return 0
+    fi
+
+    case "$CANDIDATE_PATH" in
+    "$ROOT_PATH"/*) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+mounted_disk_image_points_under_root() {
+    ROOT_PATH="$1"
+    "$HDIUTIL_PATH" info -plist 2>/dev/null | "$AWK_PATH" '
+        /<key>mount-point<\/key>/ {
+            getline
+            gsub(/^[[:space:]]*<string>/, "")
+            gsub(/<\/string>[[:space:]]*$/, "")
+            gsub(/&amp;/, "\\&")
+            gsub(/&lt;/, "<")
+            gsub(/&gt;/, ">")
+            gsub(/&quot;/, "\"")
+            gsub(/&apos;/, "'\''")
+            print
+        }
+    ' | while IFS= read -r MOUNT_PATH; do
+        [ -n "$MOUNT_PATH" ] || continue
+        CANONICAL_MOUNT_PATH=$(canonical_app_path "$MOUNT_PATH") || continue
+        if path_is_inside_or_equal "$CANONICAL_MOUNT_PATH" "$ROOT_PATH"; then
+            printf '%s\n' "$CANONICAL_MOUNT_PATH"
+        fi
+    done
+}
+
+mount_point_from_attach_plist() {
+    "$AWK_PATH" '
+        /<key>mount-point<\/key>/ {
+            getline
+            gsub(/^[[:space:]]*<string>/, "")
+            gsub(/<\/string>[[:space:]]*$/, "")
+            gsub(/&amp;/, "\\&")
+            print
+            exit
+        }
+    '
+}
+
+safe_temp_basename() {
+    printf '%s' "${1:-App.app}" | "$SED_PATH" 's#[/:]#_#g'
+}
+
+first_non_empty_line() {
+    "$AWK_PATH" 'NF { print; exit }'
+}
+
+package_info_attribute() {
+    PACKAGE_INFO_FILE="$1"
+    ATTRIBUTE_NAME="$2"
+    "$AWK_PATH" -v attr="$ATTRIBUTE_NAME" '
+        {
+            if ($0 !~ /<pkg-info[ >]/)
+                next
+            pattern = "(^|[[:space:]])" attr "=\"[^\"]*\""
+            if (match($0, pattern)) {
+                value = substr($0, RSTART, RLENGTH)
+                sub(/^[[:space:]]*/, "", value)
+                sub("^[^\"]*\"", "", value)
+                sub("\".*$", "", value)
+                print value
+                exit
+            }
+        }
+    ' "$PACKAGE_INFO_FILE" 2>/dev/null
+}
+
+notarization_status_from_spctl() {
+    SPCTL_STATUS="$1"
+    SPCTL_SOURCE="$2"
+    SPCTL_OUTPUT="$3"
+
+    if [ "$SPCTL_STATUS" -eq 0 ] && [ "$SPCTL_SOURCE" = "Notarized Developer ID" ]; then
+        printf '%s' "notarized"
+        return
+    fi
+
+    if [ "$SPCTL_STATUS" -eq 0 ]; then
+        printf '%s' "accepted_not_confirmed_notarized"
+        return
+    fi
+
+    if printf '%s\n' "$SPCTL_OUTPUT" | "$GREP_PATH" -qi "not notarized"; then
+        printf '%s' "not_notarized"
+        return
+    fi
+
+    if printf '%s\n' "$SPCTL_OUTPUT" | "$GREP_PATH" -qi "rejected"; then
+        printf '%s' "rejected"
+        return
+    fi
+
+    printf '%s' "could_not_verify"
+}
+
+codesign_strict_reason_from_output() {
+    CODESIGN_STATUS="$1"
+    CODESIGN_OUTPUT="$2"
+    LOWER_OUTPUT=$(printf '%s' "$CODESIGN_OUTPUT" | "$TR_PATH" '[:upper:]' '[:lower:]')
+
+    if [ "$CODESIGN_STATUS" -eq 0 ]; then
+        printf '%s' "valid"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "a sealed resource is missing or invalid"; then
+        printf '%s' "sealedResourceMissingOrInvalid"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "code has no resources but signature indicates they must be present"; then
+        printf '%s' "missingResourceEnvelope"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource envelope is obsolete"; then
+        printf '%s' "obsoleteResourceEnvelope"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "unsealed contents present"; then
+        printf '%s' "unsealedContents"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource added\\|file added"; then
+        printf '%s' "sealedResourceAdded"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource modified\\|file modified"; then
+        printf '%s' "sealedResourceModified"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource missing\\|file missing"; then
+        printf '%s' "sealedResourceMissing"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "invalid signature"; then
+        printf '%s' "signatureInvalid"
+        return
+    fi
+    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "cssmerr_tp_not_trusted"; then
+        printf '%s' "certificateNotTrusted"
+        return
+    fi
+
+    printf '%s' "strictValidationFailed"
+}
+
+codesign_strict_status_from_reason() {
+    CODESIGN_STATUS="$1"
+    REASON_CODE="$2"
+
+    if [ "$CODESIGN_STATUS" -eq 0 ]; then
+        printf '%s' "valid"
+        return
+    fi
+
+    case "$REASON_CODE" in
+    sealedResourceMissingOrInvalid|missingResourceEnvelope|obsoleteResourceEnvelope|unsealedContents|sealedResourceAdded|sealedResourceModified|sealedResourceMissing|signatureInvalid)
+        printf '%s' "invalid"
+        ;;
+    *)
+        printf '%s' "error"
+        ;;
+    esac
+}
+
+print_codesign_strict_section() {
+    [ "$TARGET_KIND" = "app" ] || return
+
+    print_section "codesign_strict"
+
+    if ! command_exists "$CODESIGN_PATH"; then
+        print_kv "codesign_strict_status" "error"
+        print_kv "codesign_strict_reason_code" "codesignNotFound"
+        print_kv "codesign_strict_output_b64" "$(base64_value "codesign not found")"
+        return
+    fi
+
+    CODESIGN_OUTPUT=$("$CODESIGN_PATH" --verify --strict --verbose=4 "$CANONICAL_TARGET_PATH" 2>&1)
+    CODESIGN_STATUS="$?"
+    CODESIGN_REASON=$(codesign_strict_reason_from_output "$CODESIGN_STATUS" "$CODESIGN_OUTPUT")
+    CODESIGN_REPORT_STATUS=$(codesign_strict_status_from_reason "$CODESIGN_STATUS" "$CODESIGN_REASON")
+
+    print_kv "codesign_strict_status" "$CODESIGN_REPORT_STATUS"
+    print_kv "codesign_strict_reason_code" "$CODESIGN_REASON"
+    print_kv "codesign_strict_exit_code" "$CODESIGN_STATUS"
+    print_kv "codesign_strict_output_b64" "$(base64_value "$CODESIGN_OUTPUT")"
+}
+
+package_signature_status_from_pkgutil() {
+    PKGUTIL_STATUS="$1"
+    PKGUTIL_SUMMARY="$2"
+    PKGUTIL_OUTPUT="$3"
+    LOWER_SUMMARY=$(printf '%s' "$PKGUTIL_SUMMARY" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    LOWER_OUTPUT=$(printf '%s' "$PKGUTIL_OUTPUT" | "$TR_PATH" '[:upper:]' '[:lower:]')
+
+    if [ "$PKGUTIL_STATUS" -eq 0 ]; then
+        printf '%s' "signed"
+        return
+    fi
+    if printf '%s\n%s\n' "$LOWER_SUMMARY" "$LOWER_OUTPUT" | "$GREP_PATH" -q "invalid signature"; then
+        printf '%s' "invalid"
+        return
+    fi
+    if printf '%s\n%s\n' "$LOWER_SUMMARY" "$LOWER_OUTPUT" | "$GREP_PATH" -q "no signature"; then
+        printf '%s' "unsigned"
+        return
+    fi
+
+    printf '%s' "unknown"
+}
+
+print_package_signature_section() {
+    [ "$TARGET_KIND" = "pkg" ] || return
+
+    print_section "package_signature"
+
+    if command_exists "$PKGUTIL_PATH"; then
+        PKGUTIL_OUTPUT=$("$PKGUTIL_PATH" --check-signature "$CANONICAL_TARGET_PATH" 2>&1)
+        PKGUTIL_STATUS="$?"
+        PKGUTIL_SUMMARY=$(printf '%s\n' "$PKGUTIL_OUTPUT" | "$AWK_PATH" -F': ' '/^[[:space:]]*Status:/{print $2; exit}')
+        PACKAGE_SIGNATURE_STATUS=$(package_signature_status_from_pkgutil "$PKGUTIL_STATUS" "$PKGUTIL_SUMMARY" "$PKGUTIL_OUTPUT")
+        print_kv "pkgutil_exit_code" "$PKGUTIL_STATUS"
+        print_kv "pkgutil_status" "$(escape_value "$PKGUTIL_SUMMARY")"
+        print_kv "package_signature_status" "$PACKAGE_SIGNATURE_STATUS"
+        print_kv "pkgutil_output_b64" "$(base64_value "$PKGUTIL_OUTPUT")"
+    else
+        print_kv "package_signature_status" "unknown"
+        print_kv "pkgutil_status" "pkgutil not found"
+    fi
+
+    if command_exists "$XAR_PATH"; then
+        "$XAR_PATH" --dump-toc=- -f "$CANONICAL_TARGET_PATH" 2>/dev/null | "$AWK_PATH" '
+            BEGIN {
+                in_signature = 0
+                in_certificate = 0
+                certificate = ""
+                certificate_count = 0
+            }
+            /<x-signature[ >]/ {
+                in_signature = 1
+            }
+            in_signature {
+                line = $0
+                if (line ~ /<X509Certificate>/) {
+                    in_certificate = 1
+                    sub(/^.*<X509Certificate>/, "", line)
+                }
+                if (in_certificate) {
+                    if (line ~ /<\/X509Certificate>/) {
+                        sub(/<\/X509Certificate>.*$/, "", line)
+                        gsub(/[[:space:]]/, "", line)
+                        certificate = certificate line
+                        if (length(certificate) > 0) {
+                            certificate_count++
+                            print "certificate_der_b64=" certificate
+                        }
+                        certificate = ""
+                        in_certificate = 0
+                    } else {
+                        gsub(/[[:space:]]/, "", line)
+                        certificate = certificate line
+                    }
+                }
+                if (line ~ /<\/x-signature>/) {
+                    in_signature = 0
+                }
+            }
+            END {
+                print "certificate_count=" certificate_count
+            }
+        '
+    else
+        print_kv "certificate_count" "0"
+    fi
+}
+
+print_package_payload_section() {
+    [ "$TARGET_KIND" = "pkg" ] || return
+
+    print_section "package_payload"
+
+    if ! command_exists "$PKGUTIL_PATH"; then
+        print_kv "status" "error"
+        print_kv "error" "pkgutil not found"
+        print_kv "file_count" "0"
+        return
+    fi
+
+    PAYLOAD_OUTPUT=$("$PKGUTIL_PATH" --payload-files "$CANONICAL_TARGET_PATH" 2>&1)
+    PAYLOAD_STATUS="$?"
+    print_kv "pkgutil_exit_code" "$PAYLOAD_STATUS"
+
+    if [ "$PAYLOAD_STATUS" -ne 0 ]; then
+        print_kv "status" "error"
+        print_kv "error_b64" "$(base64_value "$PAYLOAD_OUTPUT")"
+        print_kv "file_count" "0"
+        return
+    fi
+
+    PAYLOAD_COUNT=$(printf '%s\n' "$PAYLOAD_OUTPUT" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    PAYLOAD_LIMITED=$(printf '%s\n' "$PAYLOAD_OUTPUT" | "$AWK_PATH" -v max="$MAX_PACKAGE_PAYLOAD_FILES" 'NF { count++; if (count <= max) print }')
+    PAYLOAD_LIMITED_COUNT=$(printf '%s\n' "$PAYLOAD_LIMITED" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    PAYLOAD_TRUNCATED="false"
+    if [ "$PAYLOAD_COUNT" -gt "$PAYLOAD_LIMITED_COUNT" ]; then
+        PAYLOAD_TRUNCATED="true"
+    fi
+
+    print_kv "status" "ok"
+    print_kv "file_count" "$PAYLOAD_COUNT"
+    print_kv "shown_file_count" "$PAYLOAD_LIMITED_COUNT"
+    print_kv "truncated" "$PAYLOAD_TRUNCATED"
+    print_kv "files_b64" "$(base64_value "$PAYLOAD_LIMITED")"
+}
+
+print_package_info_section_from_expanded_dir() {
+    EXPANDED_DIR="$1"
+    PACKAGE_INFO_FILES=$("$FIND_PATH" "$EXPANDED_DIR" -type f -name "PackageInfo" -print 2>/dev/null | "$SORT_PATH")
+    PACKAGE_INFO_COUNT=$(printf '%s\n' "$PACKAGE_INFO_FILES" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    FIRST_PACKAGE_INFO=$(printf '%s\n' "$PACKAGE_INFO_FILES" | first_non_empty_line)
+
+    print_section "package_info"
+    print_kv "expand_status" "ok"
+    print_kv "package_count" "$PACKAGE_INFO_COUNT"
+
+    if [ -n "$FIRST_PACKAGE_INFO" ] && [ -f "$FIRST_PACKAGE_INFO" ]; then
+        print_kv "identifier" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "identifier")")"
+        print_kv "version" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "version")")"
+        print_kv "install_location" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "install-location")")"
+        print_kv "auth" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "auth")")"
+        print_kv "package_info_path" "$(escape_value "${FIRST_PACKAGE_INFO#"$EXPANDED_DIR"/}")"
+    fi
+}
+
+print_package_scripts_sections_from_expanded_dir() {
+    EXPANDED_DIR="$1"
+    SCRIPT_FILES=$("$FIND_PATH" "$EXPANDED_DIR" -type f \( -path "*/Scripts/*" -o -name "preinstall" -o -name "postinstall" -o -name "preupgrade" -o -name "postupgrade" -o -name "InstallationCheck" -o -name "VolumeCheck" \) -print 2>/dev/null | "$SORT_PATH")
+    SCRIPT_COUNT=$(printf '%s\n' "$SCRIPT_FILES" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+
+    print_section "package_scripts"
+    print_kv "script_count" "$SCRIPT_COUNT"
+
+    printf '%s\n' "$SCRIPT_FILES" | while IFS= read -r SCRIPT_PATH; do
+        [ -n "$SCRIPT_PATH" ] || continue
+        [ -f "$SCRIPT_PATH" ] || continue
+
+        RELATIVE_SCRIPT_PATH="${SCRIPT_PATH#"$EXPANDED_DIR"/}"
+        SCRIPT_SIZE=$("$WC_PATH" -c < "$SCRIPT_PATH" 2>/dev/null | "$TR_PATH" -d ' ')
+        [ -n "$SCRIPT_SIZE" ] || SCRIPT_SIZE="0"
+        SCRIPT_TRUNCATED="false"
+        if [ "$SCRIPT_SIZE" -gt "$MAX_PACKAGE_SCRIPT_BYTES" ]; then
+            SCRIPT_TRUNCATED="true"
+        fi
+
+        print_section "package_script"
+        print_kv "relative_path" "$(escape_value "$RELATIVE_SCRIPT_PATH")"
+        print_kv "size_bytes" "$SCRIPT_SIZE"
+        print_kv "truncated" "$SCRIPT_TRUNCATED"
+        print_kv "content_b64" "$("$HEAD_PATH" -c "$MAX_PACKAGE_SCRIPT_BYTES" "$SCRIPT_PATH" 2>/dev/null | "$BASE64_PATH" | "$TR_PATH" -d '\n')"
+    done
+}
+
+print_package_contents_sections() {
+    [ "$TARGET_KIND" = "pkg" ] || return
+
+    print_package_payload_section
+
+    if ! command_exists "$PKGUTIL_PATH"; then
+        print_section "package_info"
+        print_kv "expand_status" "error"
+        print_kv "expand_error" "pkgutil not found"
+        return
+    fi
+    if ! command_exists "$MKTEMP_PATH"; then
+        print_section "package_info"
+        print_kv "expand_status" "error"
+        print_kv "expand_error" "mktemp not found"
+        return
+    fi
+    if ! command_exists "$FIND_PATH" || ! command_exists "$SORT_PATH" || ! command_exists "$RM_PATH" || ! command_exists "$HEAD_PATH"; then
+        print_section "package_info"
+        print_kv "expand_status" "error"
+        print_kv "expand_error" "Required package inspection tools are not available"
+        return
+    fi
+
+    PACKAGE_EXPAND_PARENT=$("$MKTEMP_PATH" -d "${TMPDIR:-/tmp}/${SCRIPT_NAME}.pkg.XXXXXX" 2>/dev/null)
+    if [ -z "$PACKAGE_EXPAND_PARENT" ] || [ ! -d "$PACKAGE_EXPAND_PARENT" ]; then
+        print_section "package_info"
+        print_kv "expand_status" "error"
+        print_kv "expand_error" "Could not create package inspection directory"
+        return
+    fi
+    PACKAGE_EXPAND_DIR="$PACKAGE_EXPAND_PARENT/expanded"
+
+    cleanup_package_expand_dir() {
+        if [ -n "${PACKAGE_EXPAND_PARENT:-}" ] && [ -d "$PACKAGE_EXPAND_PARENT" ]; then
+            "$RM_PATH" -rf "$PACKAGE_EXPAND_PARENT" 2>/dev/null || true
+        fi
+    }
+    trap cleanup_package_expand_dir EXIT
+    trap 'cleanup_package_expand_dir; exit 130' HUP INT TERM
+
+    EXPAND_OUTPUT=$("$PKGUTIL_PATH" --expand "$CANONICAL_TARGET_PATH" "$PACKAGE_EXPAND_DIR" 2>&1)
+    EXPAND_STATUS="$?"
+    if [ "$EXPAND_STATUS" -ne 0 ]; then
+        print_section "package_info"
+        print_kv "expand_status" "error"
+        print_kv "expand_error_b64" "$(base64_value "$EXPAND_OUTPUT")"
+        cleanup_package_expand_dir
+        trap - EXIT HUP INT TERM
+        return
+    fi
+
+    print_package_info_section_from_expanded_dir "$PACKAGE_EXPAND_DIR"
+    print_package_scripts_sections_from_expanded_dir "$PACKAGE_EXPAND_DIR"
+
+    cleanup_package_expand_dir
+    trap - EXIT HUP INT TERM
+}
+
+# ---- inspect command -------------------------------------------------------
+
+cmd_inspect() {
+    command_exists "$SPCTL_PATH" || print_error_and_exit "spctl not found" "$SPCTL_PATH" 3
+
+    resolve_target_identity "$1"
+    print_target_section
+    print_codesign_strict_section
+    print_package_signature_section
+    print_package_contents_sections
+
+    print_section "notarization"
+
+    SPCTL_OUTPUT=$("$SPCTL_PATH" --assess --type "$SPCTL_TYPE" --verbose=4 "$CANONICAL_TARGET_PATH" 2>&1)
+    SPCTL_STATUS="$?"
+    SPCTL_SOURCE=$(printf '%s\n' "$SPCTL_OUTPUT" | "$AWK_PATH" -F'source=' '/source=/{print $2; exit}' | "$SED_PATH" 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    NOTARIZATION_STATUS=$(notarization_status_from_spctl "$SPCTL_STATUS" "$SPCTL_SOURCE" "$SPCTL_OUTPUT")
+
+    print_kv "spctl_exit_code" "$SPCTL_STATUS"
+    print_kv "spctl_output_b64" "$(base64_value "$SPCTL_OUTPUT")"
+    if [ -n "$SPCTL_SOURCE" ]; then
+        print_kv "spctl_source" "$(escape_value "$SPCTL_SOURCE")"
+    fi
+    print_kv "notarization_status" "$NOTARIZATION_STATUS"
+
+    print_section "done"
+    print_kv "status" "ok"
+    exit 0
+}
+
+cmd_strict_bundle_seal() {
+    validate_common_tools
+    resolve_target_identity "$1"
+    print_target_section
+    print_codesign_strict_section
+    print_section "done"
+    print_kv "status" "ok"
+    exit 0
+}
+
+# ---- open-main-app command -------------------------------------------------
+
+print_open_main_app_result() {
+    print_section "open_main_app"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "app_path" "$(escape_value "$3")"
+    fi
+    if [ "${4:-}" != "" ]; then
+        print_kv "target_path" "$(escape_value "$4")"
+    fi
+}
+
+print_open_main_app_error_and_exit() {
+    print_open_main_app_result "error" "$1" "${2:-}" "${3:-}"
+    exit "${4:-2}"
+}
+
+cmd_open_main_app() {
+    command_exists "$OPEN_PATH" || print_open_main_app_error_and_exit "open not found" "$OPEN_PATH" "" 3
+
+    TARGET_PATH="$1"
+    if [ -z "$TARGET_PATH" ]; then
+        print_open_main_app_error_and_exit "No target path was provided" "" "" 2
+    fi
+    if [ ! -e "$TARGET_PATH" ]; then
+        print_open_main_app_error_and_exit "Target path does not exist" "" "$TARGET_PATH" 2
+    fi
+
+    CANONICAL_TARGET_PATH=$(canonical_target_path "$TARGET_PATH")
+    if [ -z "$CANONICAL_TARGET_PATH" ]; then
+        print_open_main_app_error_and_exit "Could not resolve target path" "" "$TARGET_PATH" 2
+    fi
+
+    if [ ! -d "$MAIN_APP_PATH" ]; then
+        print_open_main_app_error_and_exit "App Trust Preview is not installed in /Applications" "$MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    CANONICAL_MAIN_APP_PATH=$(canonical_app_path "$MAIN_APP_PATH")
+    if [ "$CANONICAL_MAIN_APP_PATH" != "$MAIN_APP_PATH" ]; then
+        print_open_main_app_error_and_exit "Could not resolve the fixed App Trust Preview app path" "$MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    INFO_PLIST="$CANONICAL_MAIN_APP_PATH/Contents/Info.plist"
+    if [ ! -f "$INFO_PLIST" ]; then
+        print_open_main_app_error_and_exit "App Trust Preview Info.plist was not found" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    APP_BUNDLE_ID=$(trim_whitespace "$(extract_bundle_id "$INFO_PLIST")")
+    if [ "$APP_BUNDLE_ID" != "$MAIN_APP_BUNDLE_ID" ]; then
+        print_open_main_app_error_and_exit "The fixed app path is not App Trust Preview" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" >/dev/null 2>&1
+    OPEN_STATUS="$?"
+    if [ "$OPEN_STATUS" -ne 0 ]; then
+        print_open_main_app_error_and_exit "open could not launch App Trust Preview with the target" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    print_open_main_app_result "ok" "App Trust Preview open request sent" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH"
+    exit 0
+}
+
+# ---- extract-dmg-app command -----------------------------------------------
+
+cmd_extract_dmg_app() {
+    command_exists "$HDIUTIL_PATH" || print_dmg_extract_error_and_exit "hdiutil not found" 0 "" 3
+    command_exists "$DITTO_PATH" || print_dmg_extract_error_and_exit "ditto not found" 0 "" 3
+    command_exists "$FIND_PATH" || print_dmg_extract_error_and_exit "find not found" 0 "" 3
+    command_exists "$SORT_PATH" || print_dmg_extract_error_and_exit "sort not found" 0 "" 3
+    command_exists "$MKDIR_PATH" || print_dmg_extract_error_and_exit "mkdir not found" 0 "" 3
+    command_exists "$RM_PATH" || print_dmg_extract_error_and_exit "rm not found" 0 "" 3
+
+    DMG_PATH="$1"
+    DESTINATION_ROOT="$2"
+
+    if [ ! -f "$DMG_PATH" ]; then
+        print_dmg_extract_error_and_exit "Disk image does not exist" 0 "" 2
+    fi
+    case "$DMG_PATH" in
+    *.dmg) ;;
+    *) print_dmg_extract_error_and_exit "Target is not a disk image" 0 "" 2 ;;
+    esac
+
+    CANONICAL_DMG_PATH=$(canonical_target_path "$DMG_PATH")
+    if [ -z "$CANONICAL_DMG_PATH" ]; then
+        print_dmg_extract_error_and_exit "Could not resolve disk image path" 0 "" 2
+    fi
+
+    if [ -z "$DESTINATION_ROOT" ]; then
+        print_dmg_extract_error_and_exit "No extraction destination was provided" 0 "" 2
+    fi
+    "$MKDIR_PATH" -p "$DESTINATION_ROOT" 2>/dev/null || print_dmg_extract_error_and_exit "Could not create extraction destination" 0 "" 2
+    CANONICAL_DESTINATION_ROOT=$(canonical_app_path "$DESTINATION_ROOT")
+    if [ -z "$CANONICAL_DESTINATION_ROOT" ]; then
+        print_dmg_extract_error_and_exit "Could not resolve extraction destination" 0 "" 2
+    fi
+
+    EXTRACTION_DIR="$CANONICAL_DESTINATION_ROOT/dmg-$RANDOM-$$"
+    "$MKDIR_PATH" -p "$EXTRACTION_DIR" 2>/dev/null || print_dmg_extract_error_and_exit "Could not create extraction directory" 0 "" 2
+    MOUNT_ROOT="$EXTRACTION_DIR/mount"
+    MOUNT_POINT=""
+    EXTRACTION_KEEP="false"
+    cleanup_dmg_mount() {
+        DETACH_FAILED="false"
+        if [ -n "$MOUNT_POINT" ]; then
+            "$HDIUTIL_PATH" detach "$MOUNT_POINT" >/dev/null 2>&1 || "$HDIUTIL_PATH" detach -force "$MOUNT_POINT" >/dev/null 2>&1 || DETACH_FAILED="true"
+        fi
+        if [ "$DETACH_FAILED" = "true" ]; then
+            return
+        fi
+        if [ -n "$MOUNT_ROOT" ]; then
+            "$RM_PATH" -rf "$MOUNT_ROOT" 2>/dev/null || true
+        fi
+        if [ "$EXTRACTION_KEEP" != "true" ]; then
+            "$RM_PATH" -rf "$EXTRACTION_DIR" 2>/dev/null || true
+        fi
+    }
+    trap cleanup_dmg_mount EXIT
+    trap 'cleanup_dmg_mount; exit 130' HUP INT TERM
+    "$MKDIR_PATH" -p "$MOUNT_ROOT" 2>/dev/null || print_dmg_extract_error_and_exit "Could not create mount directory" 0 "" 2
+
+    ATTACH_OUTPUT=$("$HDIUTIL_PATH" attach -readonly -nobrowse -noautoopen -mountroot "$MOUNT_ROOT" -plist "$CANONICAL_DMG_PATH" 2>&1)
+    ATTACH_STATUS="$?"
+    if [ "$ATTACH_STATUS" -ne 0 ]; then
+        print_dmg_extract_error_and_exit "Could not mount disk image" 0 "" 2
+    fi
+
+    MOUNT_POINT=$(printf '%s\n' "$ATTACH_OUTPUT" | mount_point_from_attach_plist)
+    if [ -z "$MOUNT_POINT" ] || [ ! -d "$MOUNT_POINT" ]; then
+        print_dmg_extract_error_and_exit "Could not find mounted disk image volume" 0 "" 2
+    fi
+
+    APP_LIST=$(top_level_app_bundle_paths "$MOUNT_POINT")
+    APP_COUNT=$(printf '%s\n' "$APP_LIST" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    if [ "$APP_COUNT" -eq 0 ]; then
+        print_dmg_extract_result "error" "No app bundle was found in the disk image" "$APP_COUNT" ""
+        exit 2
+    fi
+
+    FIRST_APP=$(printf '%s\n' "$APP_LIST" | "$AWK_PATH" 'NF { print; exit }')
+    FIRST_APP_BASENAME=$(safe_temp_basename "${FIRST_APP##*/}")
+    COPIED_APP="$EXTRACTION_DIR/$FIRST_APP_BASENAME"
+
+    "$DITTO_PATH" "$FIRST_APP" "$COPIED_APP" 2>/dev/null
+    DITTO_STATUS="$?"
+    if [ "$DITTO_STATUS" -ne 0 ] || [ ! -d "$COPIED_APP" ]; then
+        print_dmg_extract_result "error" "Could not copy app bundle out of the disk image" "$APP_COUNT" ""
+        printf '%s\n' "$APP_LIST" | while IFS= read -r APP_PATH; do
+            [ -n "$APP_PATH" ] || continue
+            RELATIVE_APP_PATH="${APP_PATH#"$MOUNT_POINT"/}"
+            print_kv "app_relative_path" "$(escape_value "$RELATIVE_APP_PATH")"
+        done
+        exit 2
+    fi
+
+    EXTRACTION_KEEP="true"
+    print_dmg_extract_result "ok" "App bundle copied from disk image" "$APP_COUNT" "$COPIED_APP"
+    printf '%s\n' "$APP_LIST" | while IFS= read -r APP_PATH; do
+        [ -n "$APP_PATH" ] || continue
+        RELATIVE_APP_PATH="${APP_PATH#"$MOUNT_POINT"/}"
+        print_kv "app_relative_path" "$(escape_value "$RELATIVE_APP_PATH")"
+    done
+    exit 0
+}
+
+# ---- cleanup-dmg-extractions command ---------------------------------------
+
+print_dmg_cleanup_result() {
+    print_section "dmg_cleanup"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    print_kv "mount_count" "${3:-0}"
+}
+
+print_dmg_cleanup_error_and_exit() {
+    print_dmg_cleanup_result "error" "$1" "${2:-0}"
+    exit "${3:-2}"
+}
+
+cmd_cleanup_dmg_extractions() {
+    command_exists "$HDIUTIL_PATH" || print_dmg_cleanup_error_and_exit "hdiutil not found" 0 3
+    command_exists "$RM_PATH" || print_dmg_cleanup_error_and_exit "rm not found" 0 3
+    command_exists "$AWK_PATH" || print_dmg_cleanup_error_and_exit "awk not found" 0 3
+    command_exists "$SORT_PATH" || print_dmg_cleanup_error_and_exit "sort not found" 0 3
+
+    DESTINATION_ROOT="$1"
+    if [ -z "$DESTINATION_ROOT" ]; then
+        print_dmg_cleanup_error_and_exit "No extraction destination was provided" 0 2
+    fi
+    if [ ! -d "$DESTINATION_ROOT" ]; then
+        print_dmg_cleanup_result "ok" "No stale disk image extraction directory was found" 0
+        exit 0
+    fi
+
+    CANONICAL_DESTINATION_ROOT=$(canonical_app_path "$DESTINATION_ROOT")
+    if [ -z "$CANONICAL_DESTINATION_ROOT" ]; then
+        print_dmg_cleanup_error_and_exit "Could not resolve extraction destination" 0 2
+    fi
+
+    MOUNT_POINTS=$(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
+    MOUNT_COUNT=$(printf '%s\n' "$MOUNT_POINTS" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    printf '%s\n' "$MOUNT_POINTS" | "$SORT_PATH" -r | while IFS= read -r MOUNT_PATH; do
+        [ -n "$MOUNT_PATH" ] || continue
+        "$HDIUTIL_PATH" detach "$MOUNT_PATH" >/dev/null 2>&1 || "$HDIUTIL_PATH" detach -force "$MOUNT_PATH" >/dev/null 2>&1 || true
+    done
+
+    REMAINING_MOUNTS=$(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
+    REMAINING_COUNT=$(printf '%s\n' "$REMAINING_MOUNTS" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    if [ "$REMAINING_COUNT" -gt 0 ]; then
+        print_dmg_cleanup_error_and_exit "Could not detach all stale disk image mounts" "$REMAINING_COUNT" 2
+    fi
+
+    "$RM_PATH" -rf "$CANONICAL_DESTINATION_ROOT" 2>/dev/null
+    if [ -d "$CANONICAL_DESTINATION_ROOT" ]; then
+        print_dmg_cleanup_error_and_exit "Could not remove stale disk image extraction directory" "$MOUNT_COUNT" 2
+    fi
+
+    print_dmg_cleanup_result "ok" "Removed stale disk image extraction files" "$MOUNT_COUNT"
+    exit 0
+}
+
+# ---- permissions command ---------------------------------------------------
+
+# Reads one TCC database and prints a tcc_db section plus one tcc_record section
+# for every row whose client is the inspected app (by bundle id, executable
+# path, or bundle path — covering both client_type 0 and 1).
+query_tcc_db() {
+    DB_PATH="$1"
+    DB_SCOPE="$2"
+
+    print_section "tcc_db"
+    print_kv "scope" "$DB_SCOPE"
+    print_kv "path" "$(escape_value "$DB_PATH")"
+
+    if [ ! -f "$DB_PATH" ]; then
+        print_kv "exists" "false"
+        print_kv "readable" "false"
+        return
+    fi
+    print_kv "exists" "true"
+
+    SQL_BUNDLE_ID=$(sql_quote_literal "$BUNDLE_ID")
+    SQL_EXECUTABLE_PATH=$(sql_quote_literal "$EXECUTABLE_PATH")
+    SQL_CANONICAL_APP_PATH=$(sql_quote_literal "$CANONICAL_APP_PATH")
+
+    # Read-only; mode=ro so freshly-written WAL changes are still seen.
+    SQL_QUERY_MODERN="
+        SELECT
+            COALESCE(CAST(service AS TEXT), ''),
+            COALESCE(CAST(client AS TEXT), ''),
+            COALESCE(CAST(client_type AS TEXT), ''),
+            COALESCE(CAST(indirect_object_identifier AS TEXT), ''),
+            COALESCE(CAST(auth_value AS TEXT), ''),
+            COALESCE(CAST(auth_reason AS TEXT), ''),
+            COALESCE(CAST(last_modified AS TEXT), '')
+        FROM access
+        WHERE ('$SQL_BUNDLE_ID' != '' AND client = '$SQL_BUNDLE_ID' AND client_type = 0)
+           OR ('$SQL_EXECUTABLE_PATH' != '' AND client = '$SQL_EXECUTABLE_PATH' AND client_type = 1)
+           OR ('$SQL_CANONICAL_APP_PATH' != '' AND client = '$SQL_CANONICAL_APP_PATH' AND client_type = 1)
+        ORDER BY service, client_type;
+    "
+
+    SQLITE_OUTPUT=$("$SQLITE3_PATH" -readonly -separator "$SQLITE_SEPARATOR" "$DB_PATH" "$SQL_QUERY_MODERN" 2>&1)
+    SQLITE_STATUS="$?"
+    MODERN_SCHEMA="true"
+
+    if [ "$SQLITE_STATUS" -ne 0 ]; then
+        SQL_QUERY_LEGACY="
+            SELECT
+                COALESCE(CAST(service AS TEXT), ''),
+                COALESCE(CAST(client AS TEXT), ''),
+                COALESCE(CAST(client_type AS TEXT), ''),
+                '',
+                COALESCE(CAST(allowed AS TEXT), ''),
+                '',
+                ''
+            FROM access
+            WHERE ('$SQL_BUNDLE_ID' != '' AND client = '$SQL_BUNDLE_ID' AND client_type = 0)
+               OR ('$SQL_EXECUTABLE_PATH' != '' AND client = '$SQL_EXECUTABLE_PATH' AND client_type = 1)
+               OR ('$SQL_CANONICAL_APP_PATH' != '' AND client = '$SQL_CANONICAL_APP_PATH' AND client_type = 1)
+            ORDER BY service, client_type;
+        "
+        SQLITE_OUTPUT=$("$SQLITE3_PATH" -readonly -separator "$SQLITE_SEPARATOR" "$DB_PATH" "$SQL_QUERY_LEGACY" 2>&1)
+        SQLITE_STATUS="$?"
+        MODERN_SCHEMA="false"
+    fi
+
+    if [ "$SQLITE_STATUS" -ne 0 ]; then
+        print_kv "readable" "false"
+        print_section "tcc_db_error"
+        print_kv "scope" "$DB_SCOPE"
+        print_kv "sqlite_exit_code" "$SQLITE_STATUS"
+        print_kv "message_b64" "$(base64_value "$SQLITE_OUTPUT")"
+        return
+    fi
+
+    print_kv "readable" "true"
+    print_kv "modern" "$MODERN_SCHEMA"
+
+    if [ -z "$SQLITE_OUTPUT" ]; then
+        print_kv "records" "0"
+        return
+    fi
+
+    RECORD_COUNT=$(printf '%s\n' "$SQLITE_OUTPUT" | "$WC_PATH" -l | "$TR_PATH" -d ' ')
+    print_kv "records" "$RECORD_COUNT"
+
+    printf '%s\n' "$SQLITE_OUTPUT" | while IFS="$SQLITE_SEPARATOR" read -r service client client_type indirect_object_identifier auth_value auth_reason last_modified; do
+        print_section "tcc_record"
+        print_kv "scope" "$DB_SCOPE"
+        print_kv "service" "$(escape_value "$service")"
+        print_kv "client" "$(escape_value "$client")"
+        print_kv "client_type" "$(escape_value "$client_type")"
+        print_kv "indirect_object_identifier" "$(escape_value "$indirect_object_identifier")"
+        print_kv "auth_value" "$(escape_value "$auth_value")"
+        print_kv "auth_reason" "$(escape_value "$auth_reason")"
+        print_kv "last_modified" "$(escape_value "$last_modified")"
+    done
+}
+
+cmd_permissions() {
+    command_exists "$SQLITE3_PATH" || print_error_and_exit "sqlite3 not found" "$SQLITE3_PATH" 3
+
+    resolve_app_identity "$1"
+    print_app_section
+
+    if [ -z "$BUNDLE_ID" ] && [ -z "$EXECUTABLE_PATH" ]; then
+        print_error_and_exit "Bundle identifier not found" "$CANONICAL_APP_PATH" 2
+    fi
+
+    query_tcc_db "$USER_TCC_DB" "user"
+    query_tcc_db "$SYSTEM_TCC_DB" "system"
+
+    print_section "done"
+    print_kv "status" "ok"
+    exit 0
+}
+
+# ---- entry point -----------------------------------------------------------
+
+if [ "$#" -lt 2 ]; then
+    print_usage_error
+fi
+
+validate_common_tools
+
+COMMAND="$1"
+TARGET="$2"
+
+case "$COMMAND" in
+inspect)
+    if [ "$#" -ne 2 ]; then
+        print_usage_error
+    fi
+    cmd_inspect "$TARGET"
+    ;;
+strict-bundle-seal)
+    if [ "$#" -ne 2 ]; then
+        print_usage_error
+    fi
+    cmd_strict_bundle_seal "$TARGET"
+    ;;
+permissions)
+    if [ "$#" -ne 2 ]; then
+        print_usage_error
+    fi
+    cmd_permissions "$TARGET"
+    ;;
+open-main-app)
+    if [ "$#" -ne 2 ]; then
+        print_usage_error
+    fi
+    cmd_open_main_app "$TARGET"
+    ;;
+extract-dmg-app)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_extract_dmg_app "$TARGET" "$3"
+    ;;
+cleanup-dmg-extractions)
+    if [ "$#" -ne 2 ]; then
+        print_usage_error
+    fi
+    cmd_cleanup_dmg_extractions "$TARGET"
+    ;;
+*)
+    print_usage_error
+    ;;
+esac
