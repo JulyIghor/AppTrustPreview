@@ -7,6 +7,12 @@
 #
 # App Trust Preview external inspection helper.
 #
+# This script is an internal implementation helper. It does not expose all App
+# Trust Preview features and is not the supported command-line interface. For
+# the supported CLI and its available options, run the main app binary:
+#
+#   "/Applications/App Trust Preview.app/Contents/MacOS/App Trust Preview" --help
+#
 # Invoked by the com.apptrustpreview.scripts XPC service via NSUserUnixTask, so
 # it runs OUTSIDE the App Sandbox and with the responsible app's (App Trust
 # Preview's) privacy authorizations. It accepts these commands:
@@ -80,6 +86,7 @@ readonly SYSTEM_TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 readonly USER_TCC_DB="${HOME}/Library/Application Support/com.apple.TCC/TCC.db"
 readonly MAIN_APP_PATH="/Applications/App Trust Preview.app"
 readonly MAIN_APP_BUNDLE_ID="com.apptrustpreview.app"
+readonly MAIN_APP_CLI_PATH="${MAIN_APP_PATH}/Contents/MacOS/App Trust Preview"
 
 print_kv() {
     printf '%s=%s\n' "$1" "$2"
@@ -122,6 +129,25 @@ print_error_and_exit() {
         print_kv "path" "$(escape_value "$2")"
     fi
     exit "${3:-2}"
+}
+
+print_help() {
+    printf '%s\n' \
+        "$SCRIPT_NAME internal helper" \
+        "" \
+        "This script is for internal use by App Trust Preview." \
+        "It does not provide all App Trust Preview features and is not the supported CLI." \
+        "" \
+        "To use App Trust Preview from the command line, run:" \
+        "  \"$MAIN_APP_CLI_PATH\" --help" \
+        "" \
+        "Internal helper commands" \
+        "  $SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg" \
+        "  $SCRIPT_NAME strict-bundle-seal /path/to/App.app" \
+        "  $SCRIPT_NAME permissions /path/to/App.app" \
+        "  $SCRIPT_NAME open-main-app /path/to/target" \
+        "  $SCRIPT_NAME extract-dmg-app /path/to/file.dmg /path/to/app/tmp" \
+        "  $SCRIPT_NAME cleanup-dmg-extractions /path/to/app/tmp"
 }
 
 command_exists() {
@@ -170,6 +196,8 @@ print_usage_error() {
     print_section "error"
     print_kv "error" "Expected: <inspect|strict-bundle-seal|permissions|open-main-app> /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, or cleanup-dmg-extractions /path/to/app/tmp"
     print_kv "usage" "$SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg"
+    print_kv "notice" "$SCRIPT_NAME is an internal helper and does not provide all App Trust Preview features"
+    print_kv "cli_help" "\"$MAIN_APP_CLI_PATH\" --help"
     exit 2
 }
 
@@ -1107,6 +1135,16 @@ cmd_permissions() {
 }
 
 # ---- entry point -----------------------------------------------------------
+
+case "${1:-}" in
+--help|-h)
+    if [ "$#" -ne 1 ]; then
+        print_usage_error
+    fi
+    print_help
+    exit 0
+    ;;
+esac
 
 if [ "$#" -lt 2 ]; then
     print_usage_error
