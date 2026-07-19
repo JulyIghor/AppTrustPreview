@@ -44,8 +44,11 @@
 #
 #   AppTrustPreviewInspect open-main-app  /path/to/target
 #       Opens the fixed /Applications/App Trust Preview.app bundle with the
-#       selected target. The command does not accept an app path and refuses to
-#       run if the fixed bundle is missing or has the wrong bundle identifier.
+#       selected target. App targets are handed off as their parent folder plus
+#       their inner Contents folder so Launch Services never opens the app
+#       bundle itself. The caller cannot choose the App Trust Preview bundle
+#       path. The command refuses to run if the fixed bundle is missing or has
+#       the wrong bundle identifier.
 #
 # Output is a line-based ATP_SECTION / key=value stream consumed by
 # ATPInspectorOutputParser. Input targets are read-only; the DMG extraction
@@ -56,7 +59,7 @@ set -u
 set -o pipefail
 
 readonly SCRIPT_NAME="AppTrustPreviewInspect"
-readonly SCRIPT_VERSION="9"
+readonly SCRIPT_VERSION="10"
 readonly SPCTL_PATH="/usr/sbin/spctl"
 readonly CODESIGN_PATH="/usr/bin/codesign"
 readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
@@ -488,7 +491,7 @@ codesign_strict_status_from_reason() {
     fi
 
     case "$REASON_CODE" in
-    sealedResourceMissingOrInvalid|missingResourceEnvelope|obsoleteResourceEnvelope|unsealedContents|sealedResourceAdded|sealedResourceModified|sealedResourceMissing|signatureInvalid)
+    sealedResourceMissingOrInvalid | missingResourceEnvelope | obsoleteResourceEnvelope | unsealedContents | sealedResourceAdded | sealedResourceModified | sealedResourceMissing | signatureInvalid)
         printf '%s' "invalid"
         ;;
     *)
@@ -678,7 +681,7 @@ print_package_scripts_sections_from_expanded_dir() {
         [ -f "$SCRIPT_PATH" ] || continue
 
         RELATIVE_SCRIPT_PATH="${SCRIPT_PATH#"$EXPANDED_DIR"/}"
-        SCRIPT_SIZE=$("$WC_PATH" -c < "$SCRIPT_PATH" 2>/dev/null | "$TR_PATH" -d ' ')
+        SCRIPT_SIZE=$("$WC_PATH" -c <"$SCRIPT_PATH" 2>/dev/null | "$TR_PATH" -d ' ')
         [ -n "$SCRIPT_SIZE" ] || SCRIPT_SIZE="0"
         SCRIPT_TRUNCATED="false"
         if [ "$SCRIPT_SIZE" -gt "$MAX_PACKAGE_SCRIPT_BYTES" ]; then
@@ -847,7 +850,23 @@ cmd_open_main_app() {
         print_open_main_app_error_and_exit "The fixed app path is not App Trust Preview" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
     fi
 
-    "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" >/dev/null 2>&1
+    LOWER_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    case "$LOWER_TARGET_PATH" in
+    *.app)
+        TARGET_PARENT_PATH="${CANONICAL_TARGET_PATH%/*}"
+        if [ -z "$TARGET_PARENT_PATH" ] || [ "$TARGET_PARENT_PATH" = "/" ]; then
+            print_open_main_app_error_and_exit "App targets directly inside the filesystem root are not supported" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+        fi
+        TARGET_CONTENTS_PATH="$CANONICAL_TARGET_PATH/Contents"
+        if [ ! -d "$TARGET_PARENT_PATH" ] || [ ! -d "$TARGET_CONTENTS_PATH" ]; then
+            print_open_main_app_error_and_exit "App target does not have a usable parent and Contents folder" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+        fi
+        "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_CONTENTS_PATH" >/dev/null 2>&1
+        ;;
+    *)
+        "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" >/dev/null 2>&1
+        ;;
+    esac
     OPEN_STATUS="$?"
     if [ "$OPEN_STATUS" -ne 0 ]; then
         print_open_main_app_error_and_exit "open could not launch App Trust Preview with the target" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
@@ -1137,7 +1156,7 @@ cmd_permissions() {
 # ---- entry point -----------------------------------------------------------
 
 case "${1:-}" in
---help|-h)
+--help | -h)
     if [ "$#" -ne 1 ]; then
         print_usage_error
     fi
