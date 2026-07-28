@@ -18,13 +18,9 @@
 # Preview's) privacy authorizations. It accepts these commands:
 #
 #   AppTrustPreviewInspect inspect      /path/to/App.app|tool|file.pkg|file.dmg
-#       Notarization / Gatekeeper assessment (spctl) plus strict app-bundle
-#       seal verification for .app targets. Needs no special permissions.
-#
-#   AppTrustPreviewInspect strict-bundle-seal  /path/to/App.app
-#       Strict app-bundle resource seal verification only. This intentionally
-#       does not run Gatekeeper assessment, so callers can keep notarization
-#       checks disabled while still validating the signed resource seal.
+#       Notarization / Gatekeeper assessment (spctl), plus package metadata and
+#       contents that require command-line system tools. Needs no special
+#       permissions for targets the app can already read.
 #
 #   AppTrustPreviewInspect permissions  /path/to/App.app
 #       Reads the per-user and system TCC privacy databases and reports the
@@ -38,30 +34,44 @@
 #       lets the sandboxed app inspect the copied .app as if it had been opened
 #       directly.
 #
-#   AppTrustPreviewInspect cleanup-dmg-extractions  /path/to/app/tmp
-#       Detaches any disk images mounted below the app temp extraction directory
-#       and removes stale extracted files left by a previous interrupted scan.
+#   AppTrustPreviewInspect detach-dmg-mounts  /path/to/app/tmp
+#       Detaches disk images left mounted below one stale extraction directory
+#       after an interrupted scan. The app removes its own temporary files.
+#
+#   AppTrustPreviewInspect create-app-dmg  /path/to/App.app  /path/to/output.dmg
+#       Copies an app bundle into a compressed read-only disk image and adds an
+#       Applications folder link. The output path must not already exist.
+#
+#   AppTrustPreviewInspect create-app-zip  /path/to/App.app  /path/to/output.zip
+#       Creates a ZIP archive containing the app bundle while preserving its
+#       executable flags and macOS metadata. The output path must not exist.
+#
+#   AppTrustPreviewInspect copy-app  /path/to/App.app  /path/to/output.app
+#       Copies an app bundle while preserving its metadata. The exported
+#       bundle's quarantine state matches the source, and source provenance is
+#       retained using the new opaque value assigned by macOS to the copy.
 #
 #   AppTrustPreviewInspect open-main-app  /path/to/target
 #       Opens the fixed /Applications/App Trust Preview.app bundle with the
 #       selected target. App targets are handed off as their parent folder plus
-#       their inner Contents folder so Launch Services never opens the app
-#       bundle itself. The caller cannot choose the App Trust Preview bundle
-#       path. The command refuses to run if the fixed bundle is missing or has
-#       the wrong bundle identifier.
+#       an inner bundle folder so Launch Services never opens the app bundle
+#       itself. This supports ordinary macOS apps and wrapped iOS apps. The
+#       caller cannot choose the App Trust Preview bundle path. The command
+#       refuses to run if the fixed bundle is missing or has the wrong bundle
+#       identifier.
 #
 # Output is a line-based ATP_SECTION / key=value stream consumed by
-# ATPInspectorOutputParser. Input targets are read-only; the DMG extraction
-# command only writes a copied app bundle into the caller-provided temp folder.
+# ATPInspectorOutputParser. Input targets are read-only. DMG extraction writes
+# only into the caller-provided temp folder. App, ZIP, and DMG creation write
+# only to the caller-provided output path. Mount recovery only detaches volumes.
 # Nothing is uploaded or changed in place.
 
 set -u
 set -o pipefail
 
 readonly SCRIPT_NAME="AppTrustPreviewInspect"
-readonly SCRIPT_VERSION="10"
+readonly SCRIPT_VERSION="18"
 readonly SPCTL_PATH="/usr/sbin/spctl"
-readonly CODESIGN_PATH="/usr/bin/codesign"
 readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
 readonly XAR_PATH="/usr/bin/xar"
 readonly HDIUTIL_PATH="/usr/bin/hdiutil"
@@ -70,9 +80,14 @@ readonly FIND_PATH="/usr/bin/find"
 readonly OPEN_PATH="/usr/bin/open"
 readonly SORT_PATH="/usr/bin/sort"
 readonly MKTEMP_PATH="/usr/bin/mktemp"
+readonly CKSUM_PATH="/usr/bin/cksum"
+readonly LOCKF_PATH="/usr/bin/lockf"
 readonly HEAD_PATH="/usr/bin/head"
 readonly MKDIR_PATH="/bin/mkdir"
+readonly LN_PATH="/bin/ln"
+readonly MV_PATH="/bin/mv"
 readonly RM_PATH="/bin/rm"
+readonly XATTR_PATH="/usr/bin/xattr"
 readonly SQLITE3_PATH="/usr/bin/sqlite3"
 readonly PLISTBUDDY_PATH="/usr/libexec/PlistBuddy"
 readonly BASE64_PATH="/usr/bin/base64"
@@ -146,11 +161,13 @@ print_help() {
         "" \
         "Internal helper commands" \
         "  $SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg" \
-        "  $SCRIPT_NAME strict-bundle-seal /path/to/App.app" \
         "  $SCRIPT_NAME permissions /path/to/App.app" \
         "  $SCRIPT_NAME open-main-app /path/to/target" \
         "  $SCRIPT_NAME extract-dmg-app /path/to/file.dmg /path/to/app/tmp" \
-        "  $SCRIPT_NAME cleanup-dmg-extractions /path/to/app/tmp"
+        "  $SCRIPT_NAME detach-dmg-mounts /path/to/app/tmp" \
+        "  $SCRIPT_NAME create-app-dmg /path/to/App.app /path/to/output.dmg" \
+        "  $SCRIPT_NAME create-app-zip /path/to/App.app /path/to/output.zip" \
+        "  $SCRIPT_NAME copy-app /path/to/App.app /path/to/output.app"
 }
 
 command_exists() {
@@ -187,6 +204,15 @@ canonical_target_path() {
     printf '%s/%s\n' "$RESOLVED_DIR" "$TARGET_BASE"
 }
 
+path_has_extension() {
+    local path="$1"
+    local expected_extension="$2"
+    local extension="${path##*.}"
+
+    extension=$(printf '%s' "$extension" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    [ "$extension" = "$expected_extension" ]
+}
+
 extract_bundle_id() {
     "$PLISTBUDDY_PATH" -c "Print :CFBundleIdentifier" "$1" 2>/dev/null || true
 }
@@ -197,31 +223,36 @@ extract_bundle_executable() {
 
 print_usage_error() {
     print_section "error"
-    print_kv "error" "Expected: <inspect|strict-bundle-seal|permissions|open-main-app> /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, or cleanup-dmg-extractions /path/to/app/tmp"
+    print_kv "error" "Expected: <inspect|permissions|open-main-app> /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, detach-dmg-mounts /path/to/app/tmp, create-app-dmg /path/to/App.app /path/to/output.dmg, create-app-zip /path/to/App.app /path/to/output.zip, or copy-app /path/to/App.app /path/to/output.app"
     print_kv "usage" "$SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg"
     print_kv "notice" "$SCRIPT_NAME is an internal helper and does not provide all App Trust Preview features"
     print_kv "cli_help" "\"$MAIN_APP_CLI_PATH\" --help"
     exit 2
 }
 
-# Resolves CANONICAL_APP_PATH, BUNDLE_ID, EXECUTABLE_PATH from the app path in
-# $1. Exits with an error section on failure. Shared by both commands.
-resolve_app_identity() {
+# Resolves CANONICAL_APP_PATH from an app directory. Copy and disk-image
+# creation intentionally accept wrapped iOS apps, which have Wrapper instead
+# of a macOS Contents/Info.plist hierarchy.
+resolve_app_directory() {
     APP_PATH="$1"
 
     if [ ! -d "$APP_PATH" ]; then
         print_error_and_exit "Path is not a directory" "$APP_PATH" 2
     fi
 
-    case "$APP_PATH" in
-    *.app) ;;
-    *) print_error_and_exit "Path is not an app bundle" "$APP_PATH" 2 ;;
-    esac
+    path_has_extension "$APP_PATH" "app" ||
+        print_error_and_exit "Path is not an app bundle" "$APP_PATH" 2
 
     CANONICAL_APP_PATH=$(canonical_app_path "$APP_PATH")
     if [ -z "$CANONICAL_APP_PATH" ]; then
         print_error_and_exit "Could not resolve app bundle path" "$APP_PATH" 2
     fi
+}
+
+# Resolves CANONICAL_APP_PATH, BUNDLE_ID, and EXECUTABLE_PATH for commands that
+# require an ordinary macOS app identity.
+resolve_app_identity() {
+    resolve_app_directory "$1"
 
     INFO_PLIST="$CANONICAL_APP_PATH/Contents/Info.plist"
     if [ ! -f "$INFO_PLIST" ]; then
@@ -262,7 +293,8 @@ resolve_target_identity() {
     TARGET_KIND="executable"
     SPCTL_TYPE="execute"
 
-    case "$CANONICAL_TARGET_PATH" in
+    LOWER_CANONICAL_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    case "$LOWER_CANONICAL_TARGET_PATH" in
     *.app)
         if [ ! -d "$CANONICAL_TARGET_PATH" ]; then
             print_error_and_exit "App target is not a directory" "$CANONICAL_TARGET_PATH" 2
@@ -324,7 +356,7 @@ print_dmg_extract_error_and_exit() {
 
 top_level_app_bundle_paths() {
     SEARCH_ROOT="$1"
-    "$FIND_PATH" "$SEARCH_ROOT" -type d -name "*.app" -prune -print 2>/dev/null | "$SORT_PATH"
+    "$FIND_PATH" "$SEARCH_ROOT" -type d -iname "*.app" -prune -print 2>/dev/null | "$SORT_PATH"
 }
 
 path_is_inside_or_equal() {
@@ -419,108 +451,20 @@ notarization_status_from_spctl() {
         return
     fi
 
-    if printf '%s\n' "$SPCTL_OUTPUT" | "$GREP_PATH" -qi "not notarized"; then
-        printf '%s' "not_notarized"
-        return
-    fi
-
-    if printf '%s\n' "$SPCTL_OUTPUT" | "$GREP_PATH" -qi "rejected"; then
+    if printf '%s\n' "$SPCTL_OUTPUT" | "$GREP_PATH" -Eqi \
+        "rejected|no usable signature|a sealed resource is missing or invalid|code has no resources but signature indicates they must be present" || \
+       printf '%s\n' "$SPCTL_SOURCE" | "$GREP_PATH" -qi "no usable signature"; then
         printf '%s' "rejected"
         return
     fi
 
+    if printf '%s\n' "$SPCTL_OUTPUT" | "$GREP_PATH" -Eqi "not notarized|unnotarized developer id" || \
+       printf '%s\n' "$SPCTL_SOURCE" | "$GREP_PATH" -qi "unnotarized developer id"; then
+        printf '%s' "not_notarized"
+        return
+    fi
+
     printf '%s' "could_not_verify"
-}
-
-codesign_strict_reason_from_output() {
-    CODESIGN_STATUS="$1"
-    CODESIGN_OUTPUT="$2"
-    LOWER_OUTPUT=$(printf '%s' "$CODESIGN_OUTPUT" | "$TR_PATH" '[:upper:]' '[:lower:]')
-
-    if [ "$CODESIGN_STATUS" -eq 0 ]; then
-        printf '%s' "valid"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "a sealed resource is missing or invalid"; then
-        printf '%s' "sealedResourceMissingOrInvalid"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "code has no resources but signature indicates they must be present"; then
-        printf '%s' "missingResourceEnvelope"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource envelope is obsolete"; then
-        printf '%s' "obsoleteResourceEnvelope"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "unsealed contents present"; then
-        printf '%s' "unsealedContents"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource added\\|file added"; then
-        printf '%s' "sealedResourceAdded"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource modified\\|file modified"; then
-        printf '%s' "sealedResourceModified"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "resource missing\\|file missing"; then
-        printf '%s' "sealedResourceMissing"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "invalid signature"; then
-        printf '%s' "signatureInvalid"
-        return
-    fi
-    if printf '%s\n' "$LOWER_OUTPUT" | "$GREP_PATH" -q "cssmerr_tp_not_trusted"; then
-        printf '%s' "certificateNotTrusted"
-        return
-    fi
-
-    printf '%s' "strictValidationFailed"
-}
-
-codesign_strict_status_from_reason() {
-    CODESIGN_STATUS="$1"
-    REASON_CODE="$2"
-
-    if [ "$CODESIGN_STATUS" -eq 0 ]; then
-        printf '%s' "valid"
-        return
-    fi
-
-    case "$REASON_CODE" in
-    sealedResourceMissingOrInvalid | missingResourceEnvelope | obsoleteResourceEnvelope | unsealedContents | sealedResourceAdded | sealedResourceModified | sealedResourceMissing | signatureInvalid)
-        printf '%s' "invalid"
-        ;;
-    *)
-        printf '%s' "error"
-        ;;
-    esac
-}
-
-print_codesign_strict_section() {
-    [ "$TARGET_KIND" = "app" ] || return
-
-    print_section "codesign_strict"
-
-    if ! command_exists "$CODESIGN_PATH"; then
-        print_kv "codesign_strict_status" "error"
-        print_kv "codesign_strict_reason_code" "codesignNotFound"
-        print_kv "codesign_strict_output_b64" "$(base64_value "codesign not found")"
-        return
-    fi
-
-    CODESIGN_OUTPUT=$("$CODESIGN_PATH" --verify --strict --verbose=4 "$CANONICAL_TARGET_PATH" 2>&1)
-    CODESIGN_STATUS="$?"
-    CODESIGN_REASON=$(codesign_strict_reason_from_output "$CODESIGN_STATUS" "$CODESIGN_OUTPUT")
-    CODESIGN_REPORT_STATUS=$(codesign_strict_status_from_reason "$CODESIGN_STATUS" "$CODESIGN_REASON")
-
-    print_kv "codesign_strict_status" "$CODESIGN_REPORT_STATUS"
-    print_kv "codesign_strict_reason_code" "$CODESIGN_REASON"
-    print_kv "codesign_strict_exit_code" "$CODESIGN_STATUS"
-    print_kv "codesign_strict_output_b64" "$(base64_value "$CODESIGN_OUTPUT")"
 }
 
 package_signature_status_from_pkgutil() {
@@ -681,7 +625,7 @@ print_package_scripts_sections_from_expanded_dir() {
         [ -f "$SCRIPT_PATH" ] || continue
 
         RELATIVE_SCRIPT_PATH="${SCRIPT_PATH#"$EXPANDED_DIR"/}"
-        SCRIPT_SIZE=$("$WC_PATH" -c <"$SCRIPT_PATH" 2>/dev/null | "$TR_PATH" -d ' ')
+        SCRIPT_SIZE=$("$WC_PATH" -c < "$SCRIPT_PATH" 2>/dev/null | "$TR_PATH" -d ' ')
         [ -n "$SCRIPT_SIZE" ] || SCRIPT_SIZE="0"
         SCRIPT_TRUNCATED="false"
         if [ "$SCRIPT_SIZE" -gt "$MAX_PACKAGE_SCRIPT_BYTES" ]; then
@@ -762,7 +706,6 @@ cmd_inspect() {
 
     resolve_target_identity "$1"
     print_target_section
-    print_codesign_strict_section
     print_package_signature_section
     print_package_contents_sections
 
@@ -780,16 +723,6 @@ cmd_inspect() {
     fi
     print_kv "notarization_status" "$NOTARIZATION_STATUS"
 
-    print_section "done"
-    print_kv "status" "ok"
-    exit 0
-}
-
-cmd_strict_bundle_seal() {
-    validate_common_tools
-    resolve_target_identity "$1"
-    print_target_section
-    print_codesign_strict_section
     print_section "done"
     print_kv "status" "ok"
     exit 0
@@ -815,6 +748,29 @@ print_open_main_app_error_and_exit() {
     exit "${4:-2}"
 }
 
+resolve_fixed_main_app() {
+    REPORTED_TARGET="$1"
+
+    if [ ! -d "$MAIN_APP_PATH" ]; then
+        print_open_main_app_error_and_exit "App Trust Preview is not installed in /Applications" "$MAIN_APP_PATH" "$REPORTED_TARGET" 2
+    fi
+
+    CANONICAL_MAIN_APP_PATH=$(canonical_app_path "$MAIN_APP_PATH")
+    if [ "$CANONICAL_MAIN_APP_PATH" != "$MAIN_APP_PATH" ]; then
+        print_open_main_app_error_and_exit "Could not resolve the fixed App Trust Preview app path" "$MAIN_APP_PATH" "$REPORTED_TARGET" 2
+    fi
+
+    INFO_PLIST="$CANONICAL_MAIN_APP_PATH/Contents/Info.plist"
+    if [ ! -f "$INFO_PLIST" ]; then
+        print_open_main_app_error_and_exit "App Trust Preview Info.plist was not found" "$CANONICAL_MAIN_APP_PATH" "$REPORTED_TARGET" 2
+    fi
+
+    APP_BUNDLE_ID=$(trim_whitespace "$(extract_bundle_id "$INFO_PLIST")")
+    if [ "$APP_BUNDLE_ID" != "$MAIN_APP_BUNDLE_ID" ]; then
+        print_open_main_app_error_and_exit "The fixed app path is not App Trust Preview" "$CANONICAL_MAIN_APP_PATH" "$REPORTED_TARGET" 2
+    fi
+}
+
 cmd_open_main_app() {
     command_exists "$OPEN_PATH" || print_open_main_app_error_and_exit "open not found" "$OPEN_PATH" "" 3
 
@@ -831,24 +787,7 @@ cmd_open_main_app() {
         print_open_main_app_error_and_exit "Could not resolve target path" "" "$TARGET_PATH" 2
     fi
 
-    if [ ! -d "$MAIN_APP_PATH" ]; then
-        print_open_main_app_error_and_exit "App Trust Preview is not installed in /Applications" "$MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
-    fi
-
-    CANONICAL_MAIN_APP_PATH=$(canonical_app_path "$MAIN_APP_PATH")
-    if [ "$CANONICAL_MAIN_APP_PATH" != "$MAIN_APP_PATH" ]; then
-        print_open_main_app_error_and_exit "Could not resolve the fixed App Trust Preview app path" "$MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
-    fi
-
-    INFO_PLIST="$CANONICAL_MAIN_APP_PATH/Contents/Info.plist"
-    if [ ! -f "$INFO_PLIST" ]; then
-        print_open_main_app_error_and_exit "App Trust Preview Info.plist was not found" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
-    fi
-
-    APP_BUNDLE_ID=$(trim_whitespace "$(extract_bundle_id "$INFO_PLIST")")
-    if [ "$APP_BUNDLE_ID" != "$MAIN_APP_BUNDLE_ID" ]; then
-        print_open_main_app_error_and_exit "The fixed app path is not App Trust Preview" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
-    fi
+    resolve_fixed_main_app "$CANONICAL_TARGET_PATH"
 
     LOWER_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
     case "$LOWER_TARGET_PATH" in
@@ -857,11 +796,14 @@ cmd_open_main_app() {
         if [ -z "$TARGET_PARENT_PATH" ] || [ "$TARGET_PARENT_PATH" = "/" ]; then
             print_open_main_app_error_and_exit "App targets directly inside the filesystem root are not supported" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
         fi
-        TARGET_CONTENTS_PATH="$CANONICAL_TARGET_PATH/Contents"
-        if [ ! -d "$TARGET_PARENT_PATH" ] || [ ! -d "$TARGET_CONTENTS_PATH" ]; then
-            print_open_main_app_error_and_exit "App target does not have a usable parent and Contents folder" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+        TARGET_MARKER_PATH="$CANONICAL_TARGET_PATH/Contents"
+        if [ ! -d "$TARGET_MARKER_PATH" ]; then
+            TARGET_MARKER_PATH="$CANONICAL_TARGET_PATH/Wrapper"
         fi
-        "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_CONTENTS_PATH" >/dev/null 2>&1
+        if [ ! -d "$TARGET_PARENT_PATH" ] || [ ! -d "$TARGET_MARKER_PATH" ]; then
+            print_open_main_app_error_and_exit "App target does not have a usable parent and inner bundle folder" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+        fi
+        "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_MARKER_PATH" >/dev/null 2>&1
         ;;
     *)
         "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" >/dev/null 2>&1
@@ -892,10 +834,8 @@ cmd_extract_dmg_app() {
     if [ ! -f "$DMG_PATH" ]; then
         print_dmg_extract_error_and_exit "Disk image does not exist" 0 "" 2
     fi
-    case "$DMG_PATH" in
-    *.dmg) ;;
-    *) print_dmg_extract_error_and_exit "Target is not a disk image" 0 "" 2 ;;
-    esac
+    path_has_extension "$DMG_PATH" "dmg" ||
+        print_dmg_extract_error_and_exit "Target is not a disk image" 0 "" 2
 
     CANONICAL_DMG_PATH=$(canonical_target_path "$DMG_PATH")
     if [ -z "$CANONICAL_DMG_PATH" ]; then
@@ -979,39 +919,38 @@ cmd_extract_dmg_app() {
     exit 0
 }
 
-# ---- cleanup-dmg-extractions command ---------------------------------------
+# ---- detach-dmg-mounts command ---------------------------------------------
 
-print_dmg_cleanup_result() {
-    print_section "dmg_cleanup"
+print_dmg_detach_result() {
+    print_section "dmg_detach"
     print_kv "script_version" "$SCRIPT_VERSION"
     print_kv "status" "$1"
     print_kv "message" "$(escape_value "${2:-}")"
     print_kv "mount_count" "${3:-0}"
 }
 
-print_dmg_cleanup_error_and_exit() {
-    print_dmg_cleanup_result "error" "$1" "${2:-0}"
+print_dmg_detach_error_and_exit() {
+    print_dmg_detach_result "error" "$1" "${2:-0}"
     exit "${3:-2}"
 }
 
-cmd_cleanup_dmg_extractions() {
-    command_exists "$HDIUTIL_PATH" || print_dmg_cleanup_error_and_exit "hdiutil not found" 0 3
-    command_exists "$RM_PATH" || print_dmg_cleanup_error_and_exit "rm not found" 0 3
-    command_exists "$AWK_PATH" || print_dmg_cleanup_error_and_exit "awk not found" 0 3
-    command_exists "$SORT_PATH" || print_dmg_cleanup_error_and_exit "sort not found" 0 3
+cmd_detach_dmg_mounts() {
+    command_exists "$HDIUTIL_PATH" || print_dmg_detach_error_and_exit "hdiutil not found" 0 3
+    command_exists "$AWK_PATH" || print_dmg_detach_error_and_exit "awk not found" 0 3
+    command_exists "$SORT_PATH" || print_dmg_detach_error_and_exit "sort not found" 0 3
 
     DESTINATION_ROOT="$1"
     if [ -z "$DESTINATION_ROOT" ]; then
-        print_dmg_cleanup_error_and_exit "No extraction destination was provided" 0 2
+        print_dmg_detach_error_and_exit "No extraction destination was provided" 0 2
     fi
     if [ ! -d "$DESTINATION_ROOT" ]; then
-        print_dmg_cleanup_result "ok" "No stale disk image extraction directory was found" 0
+        print_dmg_detach_result "ok" "No stale disk image mount was found" 0
         exit 0
     fi
 
     CANONICAL_DESTINATION_ROOT=$(canonical_app_path "$DESTINATION_ROOT")
     if [ -z "$CANONICAL_DESTINATION_ROOT" ]; then
-        print_dmg_cleanup_error_and_exit "Could not resolve extraction destination" 0 2
+        print_dmg_detach_error_and_exit "Could not resolve extraction destination" 0 2
     fi
 
     MOUNT_POINTS=$(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
@@ -1024,15 +963,482 @@ cmd_cleanup_dmg_extractions() {
     REMAINING_MOUNTS=$(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
     REMAINING_COUNT=$(printf '%s\n' "$REMAINING_MOUNTS" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
     if [ "$REMAINING_COUNT" -gt 0 ]; then
-        print_dmg_cleanup_error_and_exit "Could not detach all stale disk image mounts" "$REMAINING_COUNT" 2
+        print_dmg_detach_error_and_exit "Could not detach all stale disk image mounts" "$REMAINING_COUNT" 2
     fi
 
-    "$RM_PATH" -rf "$CANONICAL_DESTINATION_ROOT" 2>/dev/null
-    if [ -d "$CANONICAL_DESTINATION_ROOT" ]; then
-        print_dmg_cleanup_error_and_exit "Could not remove stale disk image extraction directory" "$MOUNT_COUNT" 2
+    print_dmg_detach_result "ok" "Detached stale disk image mounts" "$MOUNT_COUNT"
+    exit 0
+}
+
+# ---- app export commands ---------------------------------------------------
+
+sync_app_bundle_quarantine() {
+    local source_path="$1"
+    local destination_path="$2"
+    local source_value=""
+    local destination_value=""
+
+    if "$XATTR_PATH" -p com.apple.quarantine "$source_path" >/dev/null 2>&1; then
+        source_value=$("$XATTR_PATH" -px com.apple.quarantine "$source_path" 2>/dev/null) ||
+            return 1
+        destination_value=$("$XATTR_PATH" -px com.apple.quarantine "$destination_path" 2>/dev/null || true)
+        if [ "$destination_value" != "$source_value" ]; then
+            "$XATTR_PATH" -wx com.apple.quarantine "$source_value" "$destination_path" 2>/dev/null ||
+                return 1
+        fi
+    else
+        "$XATTR_PATH" -d com.apple.quarantine "$destination_path" >/dev/null 2>&1 || true
     fi
 
-    print_dmg_cleanup_result "ok" "Removed stale disk image extraction files" "$MOUNT_COUNT"
+    if "$XATTR_PATH" -p com.apple.quarantine "$source_path" >/dev/null 2>&1; then
+        destination_value=$("$XATTR_PATH" -px com.apple.quarantine "$destination_path" 2>/dev/null) ||
+            return 1
+        [ "$destination_value" = "$source_value" ]
+        return
+    fi
+
+    ! "$XATTR_PATH" -p com.apple.quarantine "$destination_path" >/dev/null 2>&1
+}
+
+preserve_app_bundle_provenance() {
+    local source_path="$1"
+    local destination_path="$2"
+
+    if ! "$XATTR_PATH" -p com.apple.provenance "$source_path" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # macOS treats provenance as protected metadata and assigns a new value to
+    # a copied app. Its opaque value is not writable like an ordinary xattr, so
+    # preserve and verify the presence of the flag rather than its source token.
+    "$XATTR_PATH" -p com.apple.provenance "$destination_path" >/dev/null 2>&1
+}
+
+copy_app_bundle_preserving_metadata() {
+    local source_path="$1"
+    local destination_path="$2"
+    local ditto_output=""
+    local ditto_status=0
+
+    APP_COPY_ERROR=""
+    ditto_output=$("$DITTO_PATH" \
+        --rsrc \
+        --extattr \
+        --qtn \
+        --acl \
+        "$source_path" \
+        "$destination_path" 2>&1)
+    ditto_status="$?"
+    if [ "$ditto_status" -ne 0 ] || [ ! -d "$destination_path" ]; then
+        APP_COPY_ERROR=$(printf '%s\n' "$ditto_output" | first_non_empty_line)
+        if [ -z "$APP_COPY_ERROR" ]; then
+            APP_COPY_ERROR="Could not copy the app bundle"
+        fi
+        return 1
+    fi
+
+    if ! sync_app_bundle_quarantine "$source_path" "$destination_path"; then
+        APP_COPY_ERROR="Could not preserve the app bundle's quarantine metadata"
+        return 1
+    fi
+    if ! preserve_app_bundle_provenance "$source_path" "$destination_path"; then
+        APP_COPY_ERROR="Could not preserve the app bundle's provenance metadata"
+        return 1
+    fi
+    return 0
+}
+
+# Export commands reserve one destination at a time, build the complete result
+# in a hidden sibling, and publish it with one no-overwrite rename. The lock
+# file lives beside the output so callers with different sandbox temp folders
+# still coordinate. Cleanup removes only staging owned by this process.
+cleanup_export_transaction() {
+    if [ -n "${EXPORT_STAGING_ROOT:-}" ] && [ -d "$EXPORT_STAGING_ROOT" ]; then
+        "$RM_PATH" -rf "$EXPORT_STAGING_ROOT" 2>/dev/null || true
+    fi
+    EXPORT_STAGING_ROOT=""
+    EXPORT_STAGED_OUTPUT_PATH=""
+
+    if [ "${EXPORT_LOCK_HELD:-false}" = "true" ]; then
+        "$RM_PATH" -f "$EXPORT_LOCK_PATH" 2>/dev/null || true
+        exec 9>&-
+        EXPORT_LOCK_HELD="false"
+    fi
+}
+
+begin_export_transaction() {
+    local existing_output_message="$1"
+    local normalized_output_path=""
+    local lock_key=""
+    local lock_open_status=0
+    local lock_status=0
+
+    EXPORT_TRANSACTION_ERROR=""
+    EXPORT_STAGING_ROOT=""
+    EXPORT_STAGED_OUTPUT_PATH=""
+    EXPORT_LOCK_PATH=""
+    EXPORT_LOCK_HELD="false"
+
+    normalized_output_path=$(printf '%s' "$CANONICAL_OUTPUT_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    lock_key=$(printf '%s' "$normalized_output_path" | "$CKSUM_PATH" | "$AWK_PATH" '{ print $1 "-" $2 }')
+    if [ -z "$lock_key" ]; then
+        EXPORT_TRANSACTION_ERROR="Could not identify the export destination"
+        return 1
+    fi
+
+    EXPORT_LOCK_PATH="$CANONICAL_OUTPUT_PARENT/.${SCRIPT_NAME}.export-${lock_key}.lock"
+    { exec 9>>"$EXPORT_LOCK_PATH"; } 2>/dev/null
+    lock_open_status="$?"
+    if [ "$lock_open_status" -ne 0 ]; then
+        EXPORT_TRANSACTION_ERROR="Could not reserve the export destination"
+        return 1
+    fi
+
+    "$LOCKF_PATH" -s -t 0 9
+    lock_status="$?"
+    if [ "$lock_status" -ne 0 ]; then
+        exec 9>&-
+        EXPORT_TRANSACTION_ERROR="Another export is already writing to this output path"
+        return 1
+    fi
+    EXPORT_LOCK_HELD="true"
+
+    if [ -e "$CANONICAL_OUTPUT_PATH" ] || [ -L "$CANONICAL_OUTPUT_PATH" ]; then
+        EXPORT_TRANSACTION_ERROR="$existing_output_message"
+        cleanup_export_transaction
+        return 1
+    fi
+
+    EXPORT_STAGING_ROOT=$("$MKTEMP_PATH" -d \
+        "$CANONICAL_OUTPUT_PARENT/.${SCRIPT_NAME}.export-${lock_key}.XXXXXX" 2>/dev/null)
+    if [ -z "$EXPORT_STAGING_ROOT" ] || [ ! -d "$EXPORT_STAGING_ROOT" ]; then
+        EXPORT_TRANSACTION_ERROR="Could not create export staging directory"
+        cleanup_export_transaction
+        return 1
+    fi
+    EXPORT_STAGED_OUTPUT_PATH="$EXPORT_STAGING_ROOT/$OUTPUT_BASE"
+    return 0
+}
+
+publish_staged_export() {
+    local existing_output_message="$1"
+    local move_output=""
+    local move_status=0
+
+    EXPORT_TRANSACTION_ERROR=""
+    move_output=$("$MV_PATH" -n "$EXPORT_STAGED_OUTPUT_PATH" "$CANONICAL_OUTPUT_PARENT" 2>&1)
+    move_status="$?"
+    if [ "$move_status" -ne 0 ]; then
+        EXPORT_TRANSACTION_ERROR=$(printf '%s\n' "$move_output" | first_non_empty_line)
+        if [ -z "$EXPORT_TRANSACTION_ERROR" ]; then
+            EXPORT_TRANSACTION_ERROR="Could not publish the completed export"
+        fi
+        return 1
+    fi
+
+    if [ -e "$EXPORT_STAGED_OUTPUT_PATH" ] || [ -L "$EXPORT_STAGED_OUTPUT_PATH" ]; then
+        if [ -e "$CANONICAL_OUTPUT_PATH" ] || [ -L "$CANONICAL_OUTPUT_PATH" ]; then
+            EXPORT_TRANSACTION_ERROR="$existing_output_message"
+        else
+            EXPORT_TRANSACTION_ERROR="Could not publish the completed export"
+        fi
+        return 1
+    fi
+    if [ ! -e "$CANONICAL_OUTPUT_PATH" ] && [ ! -L "$CANONICAL_OUTPUT_PATH" ]; then
+        EXPORT_TRANSACTION_ERROR="The completed export was not found after publication"
+        return 1
+    fi
+    return 0
+}
+
+print_app_copy_result() {
+    print_section "app_copy"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "output_path" "$(escape_value "$3")"
+    fi
+}
+
+print_app_copy_error_and_exit() {
+    print_app_copy_result "error" "$1" "${2:-}"
+    exit "${3:-2}"
+}
+
+cmd_copy_app() {
+    command_exists "$DITTO_PATH" || print_app_copy_error_and_exit "ditto not found" "$DITTO_PATH" 3
+    command_exists "$MKTEMP_PATH" || print_app_copy_error_and_exit "mktemp not found" "$MKTEMP_PATH" 3
+    command_exists "$CKSUM_PATH" || print_app_copy_error_and_exit "cksum not found" "$CKSUM_PATH" 3
+    command_exists "$LOCKF_PATH" || print_app_copy_error_and_exit "lockf not found" "$LOCKF_PATH" 3
+    command_exists "$MV_PATH" || print_app_copy_error_and_exit "mv not found" "$MV_PATH" 3
+    command_exists "$RM_PATH" || print_app_copy_error_and_exit "rm not found" "$RM_PATH" 3
+    command_exists "$XATTR_PATH" || print_app_copy_error_and_exit "xattr not found" "$XATTR_PATH" 3
+
+    resolve_app_directory "$1"
+    OUTPUT_PATH="$2"
+    if [ -z "$OUTPUT_PATH" ]; then
+        print_app_copy_error_and_exit "No app bundle output path was provided" "" 2
+    fi
+    path_has_extension "$OUTPUT_PATH" "app" ||
+        print_app_copy_error_and_exit "Output path is not an app bundle" "$OUTPUT_PATH" 2
+    if [ -e "$OUTPUT_PATH" ] || [ -L "$OUTPUT_PATH" ]; then
+        print_app_copy_error_and_exit "App bundle output already exists" "$OUTPUT_PATH" 2
+    fi
+
+    OUTPUT_PARENT="${OUTPUT_PATH%/*}"
+    OUTPUT_BASE="${OUTPUT_PATH##*/}"
+    if [ "$OUTPUT_PARENT" = "$OUTPUT_PATH" ]; then
+        OUTPUT_PARENT="."
+    fi
+    CANONICAL_OUTPUT_PARENT=$(canonical_app_path "$OUTPUT_PARENT")
+    if [ -z "$CANONICAL_OUTPUT_PARENT" ] || [ ! -d "$CANONICAL_OUTPUT_PARENT" ]; then
+        print_app_copy_error_and_exit "App bundle output folder does not exist" "$OUTPUT_PARENT" 2
+    fi
+    CANONICAL_OUTPUT_PATH="$CANONICAL_OUTPUT_PARENT/$OUTPUT_BASE"
+    if path_is_inside_or_equal "$CANONICAL_OUTPUT_PATH" "$CANONICAL_APP_PATH"; then
+        print_app_copy_error_and_exit "App bundle output cannot be inside the source app" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    cleanup_app_copy() {
+        cleanup_export_transaction
+    }
+    trap cleanup_app_copy EXIT
+    trap 'cleanup_app_copy; exit 130' HUP INT TERM
+
+    if ! begin_export_transaction "App bundle output already exists"; then
+        print_app_copy_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    if ! copy_app_bundle_preserving_metadata "$CANONICAL_APP_PATH" "$EXPORT_STAGED_OUTPUT_PATH"; then
+        print_app_copy_error_and_exit "$APP_COPY_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if ! publish_staged_export "App bundle output already exists"; then
+        print_app_copy_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if [ ! -d "$CANONICAL_OUTPUT_PATH" ]; then
+        print_app_copy_error_and_exit "The copied app bundle was not found after publication" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    print_app_copy_result "ok" "App bundle copied with security metadata preserved" "$CANONICAL_OUTPUT_PATH"
+    cleanup_app_copy
+    trap - EXIT HUP INT TERM
+    exit 0
+}
+
+# ---- create-app-zip command -----------------------------------------------
+
+print_zip_create_result() {
+    print_section "zip_create"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "output_path" "$(escape_value "$3")"
+    fi
+}
+
+print_zip_create_error_and_exit() {
+    print_zip_create_result "error" "$1" "${2:-}"
+    exit "${3:-2}"
+}
+
+cmd_create_app_zip() {
+    command_exists "$DITTO_PATH" || print_zip_create_error_and_exit "ditto not found" "$DITTO_PATH" 3
+    command_exists "$MKTEMP_PATH" || print_zip_create_error_and_exit "mktemp not found" "$MKTEMP_PATH" 3
+    command_exists "$CKSUM_PATH" || print_zip_create_error_and_exit "cksum not found" "$CKSUM_PATH" 3
+    command_exists "$LOCKF_PATH" || print_zip_create_error_and_exit "lockf not found" "$LOCKF_PATH" 3
+    command_exists "$MV_PATH" || print_zip_create_error_and_exit "mv not found" "$MV_PATH" 3
+    command_exists "$RM_PATH" || print_zip_create_error_and_exit "rm not found" "$RM_PATH" 3
+
+    resolve_app_directory "$1"
+    OUTPUT_PATH="$2"
+    if [ -z "$OUTPUT_PATH" ]; then
+        print_zip_create_error_and_exit "No ZIP output path was provided" "" 2
+    fi
+    path_has_extension "$OUTPUT_PATH" "zip" ||
+        print_zip_create_error_and_exit "Output path is not a ZIP file" "$OUTPUT_PATH" 2
+    if [ -e "$OUTPUT_PATH" ] || [ -L "$OUTPUT_PATH" ]; then
+        print_zip_create_error_and_exit "ZIP output already exists" "$OUTPUT_PATH" 2
+    fi
+
+    OUTPUT_PARENT="${OUTPUT_PATH%/*}"
+    OUTPUT_BASE="${OUTPUT_PATH##*/}"
+    if [ "$OUTPUT_PARENT" = "$OUTPUT_PATH" ]; then
+        OUTPUT_PARENT="."
+    fi
+    CANONICAL_OUTPUT_PARENT=$(canonical_app_path "$OUTPUT_PARENT")
+    if [ -z "$CANONICAL_OUTPUT_PARENT" ] || [ ! -d "$CANONICAL_OUTPUT_PARENT" ]; then
+        print_zip_create_error_and_exit "ZIP output folder does not exist" "$OUTPUT_PARENT" 2
+    fi
+    CANONICAL_OUTPUT_PATH="$CANONICAL_OUTPUT_PARENT/$OUTPUT_BASE"
+    if path_is_inside_or_equal "$CANONICAL_OUTPUT_PATH" "$CANONICAL_APP_PATH"; then
+        print_zip_create_error_and_exit "ZIP output cannot be inside the source app" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    cleanup_zip_create() {
+        cleanup_export_transaction
+    }
+    trap cleanup_zip_create EXIT
+    trap 'cleanup_zip_create; exit 130' HUP INT TERM
+
+    if ! begin_export_transaction "ZIP output already exists"; then
+        print_zip_create_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    DITTO_OUTPUT=$("$DITTO_PATH" \
+        -c \
+        -k \
+        --rsrc \
+        --extattr \
+        --qtn \
+        --acl \
+        --sequesterRsrc \
+        --keepParent \
+        "$CANONICAL_APP_PATH" \
+        "$EXPORT_STAGED_OUTPUT_PATH" 2>&1)
+    DITTO_STATUS="$?"
+    if [ "$DITTO_STATUS" -ne 0 ] || [ ! -f "$EXPORT_STAGED_OUTPUT_PATH" ]; then
+        MESSAGE=$(printf '%s\n' "$DITTO_OUTPUT" | first_non_empty_line)
+        if [ -z "$MESSAGE" ]; then
+            MESSAGE="Could not create the ZIP archive"
+        fi
+        print_zip_create_error_and_exit "$MESSAGE" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if ! sync_app_bundle_quarantine "$CANONICAL_APP_PATH" "$EXPORT_STAGED_OUTPUT_PATH"; then
+        print_zip_create_error_and_exit "Could not preserve the app bundle's quarantine metadata on the ZIP archive" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if ! publish_staged_export "ZIP output already exists"; then
+        print_zip_create_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if [ ! -f "$CANONICAL_OUTPUT_PATH" ]; then
+        print_zip_create_error_and_exit "The ZIP archive was not found after publication" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    print_zip_create_result "ok" "ZIP archive created" "$CANONICAL_OUTPUT_PATH"
+    cleanup_zip_create
+    trap - EXIT HUP INT TERM
+    exit 0
+}
+
+# ---- create-app-dmg command -----------------------------------------------
+
+print_dmg_create_result() {
+    print_section "dmg_create"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "output_path" "$(escape_value "$3")"
+    fi
+}
+
+print_dmg_create_error_and_exit() {
+    print_dmg_create_result "error" "$1" "${2:-}"
+    exit "${3:-2}"
+}
+
+cmd_create_app_dmg() {
+    command_exists "$HDIUTIL_PATH" || print_dmg_create_error_and_exit "hdiutil not found" "$HDIUTIL_PATH" 3
+    command_exists "$DITTO_PATH" || print_dmg_create_error_and_exit "ditto not found" "$DITTO_PATH" 3
+    command_exists "$MKTEMP_PATH" || print_dmg_create_error_and_exit "mktemp not found" "$MKTEMP_PATH" 3
+    command_exists "$CKSUM_PATH" || print_dmg_create_error_and_exit "cksum not found" "$CKSUM_PATH" 3
+    command_exists "$LOCKF_PATH" || print_dmg_create_error_and_exit "lockf not found" "$LOCKF_PATH" 3
+    command_exists "$MKDIR_PATH" || print_dmg_create_error_and_exit "mkdir not found" "$MKDIR_PATH" 3
+    command_exists "$LN_PATH" || print_dmg_create_error_and_exit "ln not found" "$LN_PATH" 3
+    command_exists "$MV_PATH" || print_dmg_create_error_and_exit "mv not found" "$MV_PATH" 3
+    command_exists "$RM_PATH" || print_dmg_create_error_and_exit "rm not found" "$RM_PATH" 3
+    command_exists "$XATTR_PATH" || print_dmg_create_error_and_exit "xattr not found" "$XATTR_PATH" 3
+
+    resolve_app_directory "$1"
+    OUTPUT_PATH="$2"
+    if [ -z "$OUTPUT_PATH" ]; then
+        print_dmg_create_error_and_exit "No disk image output path was provided" "" 2
+    fi
+    path_has_extension "$OUTPUT_PATH" "dmg" ||
+        print_dmg_create_error_and_exit "Output path is not a DMG file" "$OUTPUT_PATH" 2
+    if [ -e "$OUTPUT_PATH" ] || [ -L "$OUTPUT_PATH" ]; then
+        print_dmg_create_error_and_exit "Disk image output already exists" "$OUTPUT_PATH" 2
+    fi
+
+    OUTPUT_PARENT="${OUTPUT_PATH%/*}"
+    OUTPUT_BASE="${OUTPUT_PATH##*/}"
+    if [ "$OUTPUT_PARENT" = "$OUTPUT_PATH" ]; then
+        OUTPUT_PARENT="."
+    fi
+    CANONICAL_OUTPUT_PARENT=$(canonical_app_path "$OUTPUT_PARENT")
+    if [ -z "$CANONICAL_OUTPUT_PARENT" ] || [ ! -d "$CANONICAL_OUTPUT_PARENT" ]; then
+        print_dmg_create_error_and_exit "Disk image output folder does not exist" "$OUTPUT_PARENT" 2
+    fi
+    CANONICAL_OUTPUT_PATH="$CANONICAL_OUTPUT_PARENT/$OUTPUT_BASE"
+    if path_is_inside_or_equal "$CANONICAL_OUTPUT_PATH" "$CANONICAL_APP_PATH"; then
+        print_dmg_create_error_and_exit "Disk image output cannot be inside the source app" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    cleanup_dmg_create() {
+        if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
+            "$RM_PATH" -rf "$WORK_DIR" 2>/dev/null || true
+        fi
+        cleanup_export_transaction
+    }
+    trap cleanup_dmg_create EXIT
+    trap 'cleanup_dmg_create; exit 130' HUP INT TERM
+
+    if ! begin_export_transaction "Disk image output already exists"; then
+        print_dmg_create_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    WORK_DIR=$("$MKTEMP_PATH" -d "${TMPDIR:-/tmp}/${SCRIPT_NAME}.create-dmg.XXXXXX" 2>/dev/null)
+    if [ -z "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+        print_dmg_create_error_and_exit "Could not create disk image staging directory" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    CONTENTS_DIR="$WORK_DIR/contents"
+
+    "$MKDIR_PATH" -p "$CONTENTS_DIR" 2>/dev/null ||
+        print_dmg_create_error_and_exit "Could not create disk image contents directory" "$CANONICAL_OUTPUT_PATH" 2
+
+    APP_BASENAME="${CANONICAL_APP_PATH##*/}"
+    STAGED_APP_PATH="$CONTENTS_DIR/$APP_BASENAME"
+    if ! copy_app_bundle_preserving_metadata "$CANONICAL_APP_PATH" "$STAGED_APP_PATH"; then
+        print_dmg_create_error_and_exit "$APP_COPY_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    "$LN_PATH" -s "/Applications" "$CONTENTS_DIR/Applications" 2>/dev/null ||
+        print_dmg_create_error_and_exit "Could not add the Applications folder link" "$CANONICAL_OUTPUT_PATH" 2
+
+    VOLUME_NAME="${APP_BASENAME%.*}"
+    VOLUME_NAME=$(safe_temp_basename "$VOLUME_NAME")
+    if [ -z "$VOLUME_NAME" ]; then
+        VOLUME_NAME="App"
+    fi
+
+    HDIUTIL_OUTPUT=$("$HDIUTIL_PATH" create \
+        -fs HFS+ \
+        -format UDZO \
+        -volname "$VOLUME_NAME" \
+        -srcfolder "$CONTENTS_DIR" \
+        "$EXPORT_STAGED_OUTPUT_PATH" 2>&1)
+    HDIUTIL_STATUS="$?"
+    if [ "$HDIUTIL_STATUS" -ne 0 ] || [ ! -f "$EXPORT_STAGED_OUTPUT_PATH" ]; then
+        MESSAGE=$(printf '%s\n' "$HDIUTIL_OUTPUT" | first_non_empty_line)
+        if [ -z "$MESSAGE" ]; then
+            MESSAGE="Could not create the compressed disk image"
+        fi
+        print_dmg_create_error_and_exit "$MESSAGE" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if ! sync_app_bundle_quarantine "$CANONICAL_APP_PATH" "$EXPORT_STAGED_OUTPUT_PATH"; then
+        print_dmg_create_error_and_exit "Could not preserve the app bundle's quarantine metadata on the disk image" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if ! publish_staged_export "Disk image output already exists"; then
+        print_dmg_create_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+    if [ ! -f "$CANONICAL_OUTPUT_PATH" ]; then
+        print_dmg_create_error_and_exit "The disk image was not found after publication" "$CANONICAL_OUTPUT_PATH" 2
+    fi
+
+    print_dmg_create_result "ok" "Compressed read-only disk image created" "$CANONICAL_OUTPUT_PATH"
+    cleanup_dmg_create
+    trap - EXIT HUP INT TERM
     exit 0
 }
 
@@ -1156,7 +1562,7 @@ cmd_permissions() {
 # ---- entry point -----------------------------------------------------------
 
 case "${1:-}" in
---help | -h)
+--help|-h)
     if [ "$#" -ne 1 ]; then
         print_usage_error
     fi
@@ -1181,12 +1587,6 @@ inspect)
     fi
     cmd_inspect "$TARGET"
     ;;
-strict-bundle-seal)
-    if [ "$#" -ne 2 ]; then
-        print_usage_error
-    fi
-    cmd_strict_bundle_seal "$TARGET"
-    ;;
 permissions)
     if [ "$#" -ne 2 ]; then
         print_usage_error
@@ -1205,11 +1605,29 @@ extract-dmg-app)
     fi
     cmd_extract_dmg_app "$TARGET" "$3"
     ;;
-cleanup-dmg-extractions)
+detach-dmg-mounts)
     if [ "$#" -ne 2 ]; then
         print_usage_error
     fi
-    cmd_cleanup_dmg_extractions "$TARGET"
+    cmd_detach_dmg_mounts "$TARGET"
+    ;;
+create-app-dmg)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_create_app_dmg "$TARGET" "$3"
+    ;;
+create-app-zip)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_create_app_zip "$TARGET" "$3"
+    ;;
+copy-app)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_copy_app "$TARGET" "$3"
     ;;
 *)
     print_usage_error
