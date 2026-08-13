@@ -51,26 +51,50 @@
 #       bundle's quarantine state matches the source, and source provenance is
 #       retained using the new opaque value assigned by macOS to the copy.
 #
+#   AppTrustPreviewInspect copy-app-for-installation  /path/to/App.app  /path/to/output.app
+#       Creates the same metadata-preserving copy, then records the explicit
+#       user installation so Gatekeeper does not launch it from a read-only
+#       AppTranslocation path.
+#
+#   AppTrustPreviewInspect finalize-installed-app  /Applications/App.app  device:inode
+#       Reapplies the user-installation state to the published app after an
+#       existing app was updated by replacing only its Contents directory. The
+#       device and inode must still identify the exact app selected by the user.
+#
+#   AppTrustPreviewInspect disk-image-identity  /path/to/file.dmg
+#       Returns the file-system identity used to bind a later Trash request to
+#       the exact disk image for which the user saw a confirmation dialog.
+#
+#   AppTrustPreviewInspect trash-disk-image  /path/to/file.dmg  device:inode:size:mtime.ns:ctime.ns
+#       Moves one disk image to the current user's Trash. The main app invokes
+#       this only after an app was installed from that image and the user
+#       explicitly confirmed the move. The identity must still match.
+#
 #   AppTrustPreviewInspect open-main-app  /path/to/target
 #       Opens the fixed /Applications/App Trust Preview.app bundle with the
-#       selected target. App targets are handed off as their parent folder plus
-#       an inner bundle folder so Launch Services never opens the app bundle
-#       itself. This supports ordinary macOS apps and wrapped iOS apps. The
-#       caller cannot choose the App Trust Preview bundle path. The command
-#       refuses to run if the fixed bundle is missing or has the wrong bundle
-#       identifier.
+#       selected target. Every target is handed off through its parent folder
+#       plus a non-launching marker, so Launch Services never opens the
+#       quarantined app, script, or executable itself. The caller cannot choose
+#       the App Trust Preview bundle path. The command refuses to run if the
+#       fixed bundle is missing or has the wrong bundle identifier.
+#
+#   AppTrustPreviewInspect open-with-app  /path/to/Viewer.app  /path/to/target
+#       Opens the selected analysis target with one user-configured viewer when
+#       the sandboxed Launch Services request could not complete. Both paths
+#       are validated and resolved before the fixed system open tool is used.
 #
 # Output is a line-based ATP_SECTION / key=value stream consumed by
-# ATPInspectorOutputParser. Input targets are read-only. DMG extraction writes
-# only into the caller-provided temp folder. App, ZIP, and DMG creation write
-# only to the caller-provided output path. Mount recovery only detaches volumes.
-# Nothing is uploaded or changed in place.
+# ATPInspectorOutputParser. Inspection targets are read-only. DMG extraction
+# writes only into the caller-provided temp folder. App, ZIP, and DMG creation
+# write only to the caller-provided output path. Mount recovery only detaches
+# volumes. The explicit trash-disk-image command moves only a .dmg file after
+# confirmation in the main app. Nothing is uploaded.
 
 set -u
 set -o pipefail
 
 readonly SCRIPT_NAME="AppTrustPreviewInspect"
-readonly SCRIPT_VERSION="18"
+readonly SCRIPT_VERSION="27"
 readonly SPCTL_PATH="/usr/sbin/spctl"
 readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
 readonly XAR_PATH="/usr/bin/xar"
@@ -87,7 +111,13 @@ readonly MKDIR_PATH="/bin/mkdir"
 readonly LN_PATH="/bin/ln"
 readonly MV_PATH="/bin/mv"
 readonly RM_PATH="/bin/rm"
+readonly CHMOD_PATH="/bin/chmod"
+readonly DF_PATH="/bin/df"
 readonly XATTR_PATH="/usr/bin/xattr"
+readonly STAT_PATH="/usr/bin/stat"
+readonly ID_PATH="/usr/bin/id"
+readonly GETCONF_PATH="/usr/bin/getconf"
+readonly TRASH_PATH="/usr/bin/trash"
 readonly SQLITE3_PATH="/usr/bin/sqlite3"
 readonly PLISTBUDDY_PATH="/usr/libexec/PlistBuddy"
 readonly BASE64_PATH="/usr/bin/base64"
@@ -96,9 +126,31 @@ readonly SED_PATH="/usr/bin/sed"
 readonly TR_PATH="/usr/bin/tr"
 readonly GREP_PATH="/usr/bin/grep"
 readonly WC_PATH="/usr/bin/wc"
+readonly DU_PATH="/usr/bin/du"
+readonly PKILL_PATH="/usr/bin/pkill"
+readonly SLEEP_PATH="/bin/sleep"
 readonly SQLITE_SEPARATOR=$'\037'
 readonly MAX_PACKAGE_PAYLOAD_FILES=5000
+readonly MAX_PACKAGE_PAYLOAD_OUTPUT_BYTES=8388608
+readonly MAX_PACKAGE_SIGNATURE_OUTPUT_BYTES=1048576
+readonly MAX_PACKAGE_TOC_OUTPUT_BYTES=4194304
+readonly MAX_PACKAGE_CERTIFICATES=16
+readonly MAX_PACKAGE_CERTIFICATE_B64_BYTES=262144
+readonly MAX_PACKAGE_CERTIFICATES_TOTAL_B64_BYTES=1048576
+readonly MAX_PACKAGE_SPCTL_OUTPUT_BYTES=1048576
+readonly MAX_PACKAGE_ARCHIVE_ENTRIES=20000
+readonly MAX_PACKAGE_ARCHIVE_LIST_BYTES=8388608
+readonly MAX_PACKAGE_PROBE_OUTPUT_BYTES=1048576
+readonly MAX_PACKAGE_EXPANDED_ENTRIES=25000
+readonly MAX_PACKAGE_EXPANDED_BYTES=2147483648
+readonly MIN_PACKAGE_FREE_BYTES=1073741824
+readonly MAX_PACKAGE_EXPAND_OUTPUT_BYTES=4194304
+readonly MAX_PACKAGE_ANALYSIS_SECONDS=35
+readonly MAX_PACKAGE_INFO_FILES=256
+readonly MAX_PACKAGE_INFO_BYTES=1048576
+readonly MAX_PACKAGE_SCRIPT_FILES=256
 readonly MAX_PACKAGE_SCRIPT_BYTES=131072
+readonly MAX_PACKAGE_TOTAL_SCRIPT_BYTES=1048576
 
 readonly SYSTEM_TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 readonly USER_TCC_DB="${HOME}/Library/Application Support/com.apple.TCC/TCC.db"
@@ -132,6 +184,10 @@ base64_value() {
     printf '%s' "${1:-}" | "$BASE64_PATH" | "$TR_PATH" -d '\n'
 }
 
+base64url_value() {
+    base64_value "${1:-}" | "$TR_PATH" '+/' '-_' | "$TR_PATH" -d '='
+}
+
 sql_quote_literal() {
     printf '%s' "${1:-}" | "$SED_PATH" "s/'/''/g"
 }
@@ -163,11 +219,16 @@ print_help() {
         "  $SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg" \
         "  $SCRIPT_NAME permissions /path/to/App.app" \
         "  $SCRIPT_NAME open-main-app /path/to/target" \
+        "  $SCRIPT_NAME open-with-app /path/to/Viewer.app /path/to/target" \
         "  $SCRIPT_NAME extract-dmg-app /path/to/file.dmg /path/to/app/tmp" \
         "  $SCRIPT_NAME detach-dmg-mounts /path/to/app/tmp" \
         "  $SCRIPT_NAME create-app-dmg /path/to/App.app /path/to/output.dmg" \
         "  $SCRIPT_NAME create-app-zip /path/to/App.app /path/to/output.zip" \
-        "  $SCRIPT_NAME copy-app /path/to/App.app /path/to/output.app"
+        "  $SCRIPT_NAME copy-app /path/to/App.app /path/to/output.app" \
+        "  $SCRIPT_NAME copy-app-for-installation /path/to/App.app /path/to/output.app" \
+        "  $SCRIPT_NAME finalize-installed-app /Applications/App.app device:inode" \
+        "  $SCRIPT_NAME disk-image-identity /path/to/file.dmg" \
+        "  $SCRIPT_NAME trash-disk-image /path/to/file.dmg device:inode:size:mtime.ns:ctime.ns"
 }
 
 command_exists() {
@@ -223,7 +284,7 @@ extract_bundle_executable() {
 
 print_usage_error() {
     print_section "error"
-    print_kv "error" "Expected: <inspect|permissions|open-main-app> /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, detach-dmg-mounts /path/to/app/tmp, create-app-dmg /path/to/App.app /path/to/output.dmg, create-app-zip /path/to/App.app /path/to/output.zip, or copy-app /path/to/App.app /path/to/output.app"
+    print_kv "error" "Expected: <inspect|permissions|open-main-app> /path/to/target, open-with-app /path/to/Viewer.app /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, detach-dmg-mounts /path/to/app/tmp, create-app-dmg /path/to/App.app /path/to/output.dmg, create-app-zip /path/to/App.app /path/to/output.zip, copy-app or copy-app-for-installation /path/to/App.app /path/to/output.app, finalize-installed-app /Applications/App.app device:inode, disk-image-identity /path/to/file.dmg, or trash-disk-image /path/to/file.dmg device:inode:size:mtime.ns:ctime.ns"
     print_kv "usage" "$SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg"
     print_kv "notice" "$SCRIPT_NAME is an internal helper and does not provide all App Trust Preview features"
     print_kv "cli_help" "\"$MAIN_APP_CLI_PATH\" --help"
@@ -416,10 +477,433 @@ first_non_empty_line() {
     "$AWK_PATH" 'NF { print; exit }'
 }
 
+print_file_b64_kv() {
+    local key="$1"
+    local file_path="$2"
+
+    printf '%s=' "$key"
+    if [ -f "$file_path" ]; then
+        "$BASE64_PATH" < "$file_path" 2>/dev/null | "$TR_PATH" -d '\n'
+    fi
+    printf '\n'
+}
+
+is_nonnegative_integer() {
+    case "${1:-}" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+    esac
+}
+
+terminate_package_process() {
+    local process_id="$1"
+
+    [ -n "$process_id" ] || return
+    "$PKILL_PATH" -TERM -P "$process_id" >/dev/null 2>&1 || true
+    kill -TERM "$process_id" >/dev/null 2>&1 || true
+    "$SLEEP_PATH" 0.25
+    "$PKILL_PATH" -KILL -P "$process_id" >/dev/null 2>&1 || true
+    kill -KILL "$process_id" >/dev/null 2>&1 || true
+    wait "$process_id" 2>/dev/null || true
+}
+
+run_bounded_package_command() {
+    local output_file="$1"
+    local maximum_bytes="$2"
+    shift 2
+
+    local process_id=""
+    local output_bytes="0"
+
+    BOUNDED_PACKAGE_COMMAND_FAILURE=""
+    BOUNDED_PACKAGE_COMMAND_STATUS=0
+    if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+        BOUNDED_PACKAGE_COMMAND_FAILURE="timeout"
+        BOUNDED_PACKAGE_COMMAND_STATUS=124
+        return 1
+    fi
+    : > "$output_file" 2>/dev/null || {
+        BOUNDED_PACKAGE_COMMAND_FAILURE="output_unavailable"
+        BOUNDED_PACKAGE_COMMAND_STATUS=125
+        return 1
+    }
+
+    "$@" > "$output_file" 2>&1 &
+    process_id="$!"
+    PACKAGE_ACTIVE_PROCESS_ID="$process_id"
+
+    while kill -0 "$process_id" >/dev/null 2>&1; do
+        output_bytes=$("$STAT_PATH" -f '%z' "$output_file" 2>/dev/null)
+        case "$output_bytes" in
+        ''|*[!0-9]*)
+            BOUNDED_PACKAGE_COMMAND_FAILURE="output_unavailable"
+            ;;
+        *)
+            if [ "$output_bytes" -gt "$maximum_bytes" ]; then
+                BOUNDED_PACKAGE_COMMAND_FAILURE="output_limit"
+            fi
+            ;;
+        esac
+        if [ -z "$BOUNDED_PACKAGE_COMMAND_FAILURE" ] &&
+           [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+            BOUNDED_PACKAGE_COMMAND_FAILURE="timeout"
+        fi
+        if [ -n "$BOUNDED_PACKAGE_COMMAND_FAILURE" ]; then
+            terminate_package_process "$process_id"
+            PACKAGE_ACTIVE_PROCESS_ID=""
+            BOUNDED_PACKAGE_COMMAND_STATUS=124
+            return 1
+        fi
+        "$SLEEP_PATH" 0.25
+    done
+
+    wait "$process_id"
+    BOUNDED_PACKAGE_COMMAND_STATUS="$?"
+    PACKAGE_ACTIVE_PROCESS_ID=""
+
+    output_bytes=$("$STAT_PATH" -f '%z' "$output_file" 2>/dev/null)
+    case "$output_bytes" in
+    ''|*[!0-9]*)
+        BOUNDED_PACKAGE_COMMAND_FAILURE="output_unavailable"
+        return 1
+        ;;
+    *)
+        if [ "$output_bytes" -gt "$maximum_bytes" ]; then
+            BOUNDED_PACKAGE_COMMAND_FAILURE="output_limit"
+            return 1
+        fi
+        ;;
+    esac
+    return 0
+}
+
+run_bounded_package_probe() {
+    local output_file="$1"
+    local maximum_bytes="$2"
+    shift 2
+
+    local process_id=""
+    local output_bytes="0"
+
+    PACKAGE_PROBE_FAILURE=""
+    PACKAGE_PROBE_STATUS=0
+    if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+        PACKAGE_PROBE_FAILURE="timeout"
+        PACKAGE_PROBE_STATUS=124
+        return 1
+    fi
+    : > "$output_file" 2>/dev/null || {
+        PACKAGE_PROBE_FAILURE="output_unavailable"
+        PACKAGE_PROBE_STATUS=125
+        return 1
+    }
+
+    "$@" > "$output_file" 2>&1 &
+    process_id="$!"
+    PACKAGE_ACTIVE_PROBE_PROCESS_ID="$process_id"
+
+    while kill -0 "$process_id" >/dev/null 2>&1; do
+        output_bytes=$("$STAT_PATH" -f '%z' "$output_file" 2>/dev/null)
+        if ! is_nonnegative_integer "$output_bytes"; then
+            PACKAGE_PROBE_FAILURE="output_unavailable"
+        elif [ "$output_bytes" -gt "$maximum_bytes" ]; then
+            PACKAGE_PROBE_FAILURE="output_limit"
+        elif [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+            PACKAGE_PROBE_FAILURE="timeout"
+        fi
+
+        if [ -n "$PACKAGE_PROBE_FAILURE" ]; then
+            terminate_package_process "$process_id"
+            PACKAGE_ACTIVE_PROBE_PROCESS_ID=""
+            if [ "$PACKAGE_PROBE_FAILURE" = "timeout" ]; then
+                PACKAGE_PROBE_STATUS=124
+            else
+                PACKAGE_PROBE_STATUS=125
+            fi
+            return 1
+        fi
+        "$SLEEP_PATH" 0.25
+    done
+
+    wait "$process_id"
+    PACKAGE_PROBE_STATUS="$?"
+    PACKAGE_ACTIVE_PROBE_PROCESS_ID=""
+
+    if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+        PACKAGE_PROBE_FAILURE="timeout"
+        PACKAGE_PROBE_STATUS=124
+        return 1
+    fi
+    output_bytes=$("$STAT_PATH" -f '%z' "$output_file" 2>/dev/null)
+    if ! is_nonnegative_integer "$output_bytes"; then
+        PACKAGE_PROBE_FAILURE="output_unavailable"
+        return 1
+    fi
+    if [ "$output_bytes" -gt "$maximum_bytes" ]; then
+        PACKAGE_PROBE_FAILURE="output_limit"
+        return 1
+    fi
+    return 0
+}
+
+bounded_nonempty_line_count() {
+    local file_path="$1"
+    local maximum_count="$2"
+
+    "$AWK_PATH" -v max="$maximum_count" '
+        NF {
+            count++
+            if (count > max) {
+                print max + 1
+                over = 1
+                exit
+            }
+        }
+        END {
+            if (!over)
+                print count + 0
+        }
+    ' "$file_path" 2>/dev/null
+}
+
+directory_entry_count_up_to_limit() {
+    local directory_path="$1"
+    local maximum_count="$2"
+
+    if [ ! -d "$directory_path" ]; then
+        printf '0\n'
+        return
+    fi
+
+    "$FIND_PATH" "$directory_path" -mindepth 1 -print 2>/dev/null |
+        "$AWK_PATH" -v max="$maximum_count" '
+            {
+                count++
+                if (count > max) {
+                    print max + 1
+                    over = 1
+                    exit
+                }
+            }
+            END {
+                if (!over)
+                    print count + 0
+            }
+        '
+}
+
+package_directory_size_bytes() {
+    local directory_path="$1"
+
+    if [ ! -d "$directory_path" ]; then
+        printf '0\n'
+        return
+    fi
+    "$DU_PATH" -sk "$directory_path" 2>/dev/null |
+        "$AWK_PATH" 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f\n", $1 * 1024; found = 1 } END { if (!found) exit 1 }'
+}
+
+package_available_bytes() {
+    local directory_path="$1"
+
+    "$DF_PATH" -Pk "$directory_path" 2>/dev/null |
+        "$AWK_PATH" 'NR > 1 && $4 ~ /^[0-9]+$/ { available = $4 } END { if (available != "") printf "%.0f\n", available * 1024; else exit 1 }'
+}
+
+collect_package_expansion_tree_metrics() {
+    local expanded_directory="$1"
+    local work_directory="$2"
+    local entry_count_file="$work_directory/expanded-entry-count"
+    local size_output_file="$work_directory/expanded-size-output"
+    local entry_count="0"
+    local size_bytes="0"
+
+    PACKAGE_TREE_METRICS_FAILURE=""
+    PACKAGE_TREE_ENTRY_COUNT="0"
+    PACKAGE_TREE_SIZE_BYTES="0"
+
+    if ! run_bounded_package_probe "$entry_count_file" \
+        "$MAX_PACKAGE_PROBE_OUTPUT_BYTES" \
+        directory_entry_count_up_to_limit \
+        "$expanded_directory" \
+        "$MAX_PACKAGE_EXPANDED_ENTRIES"; then
+        if [ "$PACKAGE_PROBE_FAILURE" = "timeout" ]; then
+            PACKAGE_TREE_METRICS_FAILURE="Package expansion exceeded the safe time limit"
+        else
+            PACKAGE_TREE_METRICS_FAILURE="Package expansion entry count could not be verified safely"
+        fi
+        return 1
+    fi
+    entry_count=$(first_non_empty_line < "$entry_count_file")
+    if ! is_nonnegative_integer "$entry_count"; then
+        PACKAGE_TREE_METRICS_FAILURE="Package expansion entry count could not be verified safely"
+        return 1
+    fi
+    if [ "$PACKAGE_PROBE_STATUS" -ne 0 ] &&
+       [ "$entry_count" -le "$MAX_PACKAGE_EXPANDED_ENTRIES" ]; then
+        PACKAGE_TREE_METRICS_FAILURE="Package expansion entry count could not be verified safely"
+        return 1
+    fi
+    PACKAGE_TREE_ENTRY_COUNT="$entry_count"
+    if [ "$entry_count" -gt "$MAX_PACKAGE_EXPANDED_ENTRIES" ]; then
+        return 0
+    fi
+
+    if ! run_bounded_package_probe "$size_output_file" \
+        "$MAX_PACKAGE_PROBE_OUTPUT_BYTES" \
+        package_directory_size_bytes \
+        "$expanded_directory"; then
+        if [ "$PACKAGE_PROBE_FAILURE" = "timeout" ]; then
+            PACKAGE_TREE_METRICS_FAILURE="Package expansion exceeded the safe time limit"
+        else
+            PACKAGE_TREE_METRICS_FAILURE="Package expansion size could not be verified safely"
+        fi
+        return 1
+    fi
+    if [ "$PACKAGE_PROBE_STATUS" -ne 0 ]; then
+        PACKAGE_TREE_METRICS_FAILURE="Package expansion size could not be verified safely"
+        return 1
+    fi
+    size_bytes=$(first_non_empty_line < "$size_output_file")
+    if ! is_nonnegative_integer "$size_bytes"; then
+        PACKAGE_TREE_METRICS_FAILURE="Package expansion size could not be verified safely"
+        return 1
+    fi
+    PACKAGE_TREE_SIZE_BYTES="$size_bytes"
+    return 0
+}
+
+run_monitored_package_expand() {
+    local output_file="$1"
+    local expanded_directory="$2"
+    local work_directory="$3"
+    local process_id=""
+    local output_bytes="0"
+    local expanded_entries="0"
+    local expanded_bytes="0"
+    local available_bytes="0"
+
+    PACKAGE_EXPAND_FAILURE=""
+    PACKAGE_EXPAND_STATUS=0
+    PACKAGE_ACTIVE_PROBE_PROCESS_ID=""
+    if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+        PACKAGE_EXPAND_FAILURE="Package analysis exceeded the safe time limit"
+        PACKAGE_EXPAND_STATUS=124
+        return 1
+    fi
+    : > "$output_file" 2>/dev/null || {
+        PACKAGE_EXPAND_FAILURE="Package expansion output could not be created"
+        PACKAGE_EXPAND_STATUS=125
+        return 1
+    }
+
+    available_bytes=$(package_available_bytes "$work_directory")
+    case "$available_bytes" in
+    ''|*[!0-9]*)
+        PACKAGE_EXPAND_FAILURE="Available disk space could not be verified"
+        PACKAGE_EXPAND_STATUS=125
+        return 1
+        ;;
+    esac
+    if [ "$available_bytes" -lt "$MIN_PACKAGE_FREE_BYTES" ]; then
+        PACKAGE_EXPAND_FAILURE="Not enough free disk space to inspect the package safely"
+        PACKAGE_EXPAND_STATUS=125
+        return 1
+    fi
+
+    "$PKGUTIL_PATH" --expand "$CANONICAL_TARGET_PATH" "$expanded_directory" > "$output_file" 2>&1 &
+    process_id="$!"
+    PACKAGE_ACTIVE_PROCESS_ID="$process_id"
+
+    while kill -0 "$process_id" >/dev/null 2>&1; do
+        output_bytes=$("$STAT_PATH" -f '%z' "$output_file" 2>/dev/null)
+        if ! collect_package_expansion_tree_metrics \
+            "$expanded_directory" \
+            "$work_directory"; then
+            PACKAGE_EXPAND_FAILURE="$PACKAGE_TREE_METRICS_FAILURE"
+        else
+            expanded_entries="$PACKAGE_TREE_ENTRY_COUNT"
+            expanded_bytes="$PACKAGE_TREE_SIZE_BYTES"
+        fi
+        if [ -z "$PACKAGE_EXPAND_FAILURE" ]; then
+            available_bytes=$(package_available_bytes "$work_directory")
+        fi
+
+        if [ -z "$PACKAGE_EXPAND_FAILURE" ] &&
+           { ! is_nonnegative_integer "$output_bytes" ||
+             ! is_nonnegative_integer "$expanded_entries" ||
+             ! is_nonnegative_integer "$expanded_bytes" ||
+             ! is_nonnegative_integer "$available_bytes"; }; then
+            PACKAGE_EXPAND_FAILURE="Package expansion safety limits could not be verified"
+        elif [ -z "$PACKAGE_EXPAND_FAILURE" ]; then
+            if [ "$output_bytes" -gt "$MAX_PACKAGE_EXPAND_OUTPUT_BYTES" ]; then
+                PACKAGE_EXPAND_FAILURE="Package expansion produced too much diagnostic output"
+            elif [ "$expanded_entries" -gt "$MAX_PACKAGE_EXPANDED_ENTRIES" ]; then
+                PACKAGE_EXPAND_FAILURE="Package expansion contains too many files"
+            elif [ "$expanded_bytes" -gt "$MAX_PACKAGE_EXPANDED_BYTES" ]; then
+                PACKAGE_EXPAND_FAILURE="Package expansion exceeded the safe size limit"
+            elif [ "$available_bytes" -lt "$MIN_PACKAGE_FREE_BYTES" ]; then
+                PACKAGE_EXPAND_FAILURE="Package expansion would leave too little free disk space"
+            elif [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+                PACKAGE_EXPAND_FAILURE="Package expansion exceeded the safe time limit"
+            fi
+        fi
+
+        if [ -n "$PACKAGE_EXPAND_FAILURE" ]; then
+            terminate_package_process "$process_id"
+            PACKAGE_ACTIVE_PROCESS_ID=""
+            PACKAGE_EXPAND_STATUS=124
+            return 1
+        fi
+        "$SLEEP_PATH" 0.25
+    done
+
+    wait "$process_id"
+    PACKAGE_EXPAND_STATUS="$?"
+    PACKAGE_ACTIVE_PROCESS_ID=""
+
+    output_bytes=$("$STAT_PATH" -f '%z' "$output_file" 2>/dev/null)
+    if ! collect_package_expansion_tree_metrics \
+        "$expanded_directory" \
+        "$work_directory"; then
+        PACKAGE_EXPAND_FAILURE="$PACKAGE_TREE_METRICS_FAILURE"
+        return 1
+    fi
+    expanded_entries="$PACKAGE_TREE_ENTRY_COUNT"
+    expanded_bytes="$PACKAGE_TREE_SIZE_BYTES"
+    available_bytes=$(package_available_bytes "$work_directory")
+    if ! is_nonnegative_integer "$output_bytes" ||
+       ! is_nonnegative_integer "$expanded_entries" ||
+       ! is_nonnegative_integer "$expanded_bytes" ||
+       ! is_nonnegative_integer "$available_bytes"; then
+        PACKAGE_EXPAND_FAILURE="Package expansion safety limits could not be verified"
+        return 1
+    fi
+    if [ "$output_bytes" -gt "$MAX_PACKAGE_EXPAND_OUTPUT_BYTES" ]; then
+        PACKAGE_EXPAND_FAILURE="Package expansion produced too much diagnostic output"
+        return 1
+    fi
+    if [ "$expanded_entries" -gt "$MAX_PACKAGE_EXPANDED_ENTRIES" ]; then
+        PACKAGE_EXPAND_FAILURE="Package expansion contains too many files"
+        return 1
+    fi
+    if [ "$expanded_bytes" -gt "$MAX_PACKAGE_EXPANDED_BYTES" ]; then
+        PACKAGE_EXPAND_FAILURE="Package expansion exceeded the safe size limit"
+        return 1
+    fi
+    if [ "$available_bytes" -lt "$MIN_PACKAGE_FREE_BYTES" ]; then
+        PACKAGE_EXPAND_FAILURE="Package expansion would leave too little free disk space"
+        return 1
+    fi
+    return 0
+}
+
 package_info_attribute() {
-    PACKAGE_INFO_FILE="$1"
-    ATTRIBUTE_NAME="$2"
-    "$AWK_PATH" -v attr="$ATTRIBUTE_NAME" '
+    local package_info_file="$1"
+    local attribute_name="$2"
+
+    "$HEAD_PATH" -c "$MAX_PACKAGE_INFO_BYTES" "$package_info_file" 2>/dev/null |
+    "$AWK_PATH" -v attr="$attribute_name" '
         {
             if ($0 !~ /<pkg-info[ >]/)
                 next
@@ -433,7 +917,7 @@ package_info_attribute() {
                 exit
             }
         }
-    ' "$PACKAGE_INFO_FILE" 2>/dev/null
+    '
 }
 
 notarization_status_from_spctl() {
@@ -467,22 +951,96 @@ notarization_status_from_spctl() {
     printf '%s' "could_not_verify"
 }
 
-package_signature_status_from_pkgutil() {
-    PKGUTIL_STATUS="$1"
-    PKGUTIL_SUMMARY="$2"
-    PKGUTIL_OUTPUT="$3"
-    LOWER_SUMMARY=$(printf '%s' "$PKGUTIL_SUMMARY" | "$TR_PATH" '[:upper:]' '[:lower:]')
-    LOWER_OUTPUT=$(printf '%s' "$PKGUTIL_OUTPUT" | "$TR_PATH" '[:upper:]' '[:lower:]')
+notarization_status_from_spctl_file() {
+    local spctl_status="$1"
+    local spctl_source="$2"
+    local spctl_output_file="$3"
 
-    if [ "$PKGUTIL_STATUS" -eq 0 ]; then
+    if [ "$spctl_status" -eq 0 ] &&
+       [ "$spctl_source" = "Notarized Developer ID" ]; then
+        printf '%s' "notarized"
+        return
+    fi
+    if [ "$spctl_status" -eq 0 ]; then
+        printf '%s' "accepted_not_confirmed_notarized"
+        return
+    fi
+    if "$GREP_PATH" -Eqi \
+        "rejected|no usable signature|a sealed resource is missing or invalid|code has no resources but signature indicates they must be present" \
+        "$spctl_output_file" 2>/dev/null ||
+       printf '%s\n' "$spctl_source" | "$GREP_PATH" -qi "no usable signature"; then
+        printf '%s' "rejected"
+        return
+    fi
+    if "$GREP_PATH" -Eqi \
+        "not notarized|unnotarized developer id" \
+        "$spctl_output_file" 2>/dev/null ||
+       printf '%s\n' "$spctl_source" | "$GREP_PATH" -qi "unnotarized developer id"; then
+        printf '%s' "not_notarized"
+        return
+    fi
+    printf '%s' "could_not_verify"
+}
+
+print_bounded_package_notarization_section() {
+    local work_directory="$1"
+    local spctl_output_file="$work_directory/spctl-output"
+    local spctl_source=""
+    local notarization_status="could_not_verify"
+
+    print_section "notarization"
+    if ! run_bounded_package_command "$spctl_output_file" \
+        "$MAX_PACKAGE_SPCTL_OUTPUT_BYTES" \
+        "$SPCTL_PATH" --assess --type "$SPCTL_TYPE" --verbose=4 \
+        "$CANONICAL_TARGET_PATH"; then
+        print_kv "spctl_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
+        print_file_b64_kv "spctl_output_b64" "$spctl_output_file"
+        case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
+        timeout)
+            print_kv "spctl_error" "Package assessment exceeded the safe time limit"
+            ;;
+        output_limit)
+            print_kv "spctl_error" "Package assessment exceeded the safe output limit"
+            ;;
+        *)
+            print_kv "spctl_error" "Package assessment could not be captured safely"
+            ;;
+        esac
+        print_kv "notarization_status" "could_not_verify"
+        return
+    fi
+
+    spctl_source=$("$AWK_PATH" -F'source=' \
+        '/source=/{print $2; exit}' "$spctl_output_file" 2>/dev/null |
+        "$SED_PATH" 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    notarization_status=$(notarization_status_from_spctl_file \
+        "$BOUNDED_PACKAGE_COMMAND_STATUS" \
+        "$spctl_source" \
+        "$spctl_output_file")
+    print_kv "spctl_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
+    print_file_b64_kv "spctl_output_b64" "$spctl_output_file"
+    if [ -n "$spctl_source" ]; then
+        print_kv "spctl_source" "$(escape_value "$spctl_source")"
+    fi
+    print_kv "notarization_status" "$notarization_status"
+}
+
+package_signature_status_from_pkgutil_file() {
+    local pkgutil_status="$1"
+    local pkgutil_summary="$2"
+    local pkgutil_output_file="$3"
+
+    if [ "$pkgutil_status" -eq 0 ]; then
         printf '%s' "signed"
         return
     fi
-    if printf '%s\n%s\n' "$LOWER_SUMMARY" "$LOWER_OUTPUT" | "$GREP_PATH" -q "invalid signature"; then
+    if printf '%s\n' "$pkgutil_summary" | "$GREP_PATH" -Eqi "invalid signature" ||
+       "$GREP_PATH" -Eqi "invalid signature" "$pkgutil_output_file" 2>/dev/null; then
         printf '%s' "invalid"
         return
     fi
-    if printf '%s\n%s\n' "$LOWER_SUMMARY" "$LOWER_OUTPUT" | "$GREP_PATH" -q "no signature"; then
+    if printf '%s\n' "$pkgutil_summary" | "$GREP_PATH" -Eqi "no signature" ||
+       "$GREP_PATH" -Eqi "no signature" "$pkgutil_output_file" 2>/dev/null; then
         printf '%s' "unsigned"
         return
     fi
@@ -491,31 +1049,73 @@ package_signature_status_from_pkgutil() {
 }
 
 print_package_signature_section() {
-    [ "$TARGET_KIND" = "pkg" ] || return
+    local work_directory="$1"
+    local signature_output_file="$work_directory/signature-output"
+    local toc_output_file="$work_directory/signature-toc"
+    local pkgutil_summary=""
+    local package_signature_status="unknown"
 
     print_section "package_signature"
 
     if command_exists "$PKGUTIL_PATH"; then
-        PKGUTIL_OUTPUT=$("$PKGUTIL_PATH" --check-signature "$CANONICAL_TARGET_PATH" 2>&1)
-        PKGUTIL_STATUS="$?"
-        PKGUTIL_SUMMARY=$(printf '%s\n' "$PKGUTIL_OUTPUT" | "$AWK_PATH" -F': ' '/^[[:space:]]*Status:/{print $2; exit}')
-        PACKAGE_SIGNATURE_STATUS=$(package_signature_status_from_pkgutil "$PKGUTIL_STATUS" "$PKGUTIL_SUMMARY" "$PKGUTIL_OUTPUT")
-        print_kv "pkgutil_exit_code" "$PKGUTIL_STATUS"
-        print_kv "pkgutil_status" "$(escape_value "$PKGUTIL_SUMMARY")"
-        print_kv "package_signature_status" "$PACKAGE_SIGNATURE_STATUS"
-        print_kv "pkgutil_output_b64" "$(base64_value "$PKGUTIL_OUTPUT")"
+        if run_bounded_package_command "$signature_output_file" \
+            "$MAX_PACKAGE_SIGNATURE_OUTPUT_BYTES" \
+            "$PKGUTIL_PATH" --check-signature "$CANONICAL_TARGET_PATH"; then
+            pkgutil_summary=$("$AWK_PATH" -F': ' \
+                '/^[[:space:]]*Status:/{print $2; exit}' \
+                "$signature_output_file" 2>/dev/null)
+            package_signature_status=$(package_signature_status_from_pkgutil_file \
+                "$BOUNDED_PACKAGE_COMMAND_STATUS" \
+                "$pkgutil_summary" \
+                "$signature_output_file")
+            print_kv "pkgutil_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
+            print_kv "pkgutil_status" "$(escape_value "$pkgutil_summary")"
+            print_kv "package_signature_status" "$package_signature_status"
+            print_file_b64_kv "pkgutil_output_b64" "$signature_output_file"
+        else
+            print_kv "pkgutil_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
+            print_kv "package_signature_status" "unknown"
+            case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
+            timeout)
+                print_kv "pkgutil_status" "Package signature check exceeded the safe time limit"
+                ;;
+            output_limit)
+                print_kv "pkgutil_status" "Package signature check exceeded the safe output limit"
+                ;;
+            *)
+                print_kv "pkgutil_status" "Package signature check could not be captured safely"
+                ;;
+            esac
+        fi
     else
         print_kv "package_signature_status" "unknown"
         print_kv "pkgutil_status" "pkgutil not found"
     fi
 
     if command_exists "$XAR_PATH"; then
-        "$XAR_PATH" --dump-toc=- -f "$CANONICAL_TARGET_PATH" 2>/dev/null | "$AWK_PATH" '
+        if ! run_bounded_package_command "$toc_output_file" \
+            "$MAX_PACKAGE_TOC_OUTPUT_BYTES" \
+            "$XAR_PATH" --dump-toc=- -f "$CANONICAL_TARGET_PATH"; then
+            print_kv "certificate_count" "0"
+            print_kv "certificates_truncated" "true"
+            return
+        fi
+        if [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -ne 0 ]; then
+            print_kv "certificate_count" "0"
+            return
+        fi
+        "$AWK_PATH" \
+            -v max_count="$MAX_PACKAGE_CERTIFICATES" \
+            -v max_certificate_bytes="$MAX_PACKAGE_CERTIFICATE_B64_BYTES" \
+            -v max_total_bytes="$MAX_PACKAGE_CERTIFICATES_TOTAL_B64_BYTES" '
             BEGIN {
                 in_signature = 0
                 in_certificate = 0
                 certificate = ""
+                certificate_oversize = 0
                 certificate_count = 0
+                total_bytes = 0
+                truncated = 0
             }
             /<x-signature[ >]/ {
                 in_signature = 1
@@ -530,16 +1130,34 @@ print_package_signature_section() {
                     if (line ~ /<\/X509Certificate>/) {
                         sub(/<\/X509Certificate>.*$/, "", line)
                         gsub(/[[:space:]]/, "", line)
-                        certificate = certificate line
-                        if (length(certificate) > 0) {
+                        if (length(certificate) <= max_certificate_bytes)
+                            certificate = certificate line
+                        else {
+                            certificate_oversize = 1
+                            truncated = 1
+                        }
+                        if (length(certificate) > 0 &&
+                            !certificate_oversize &&
+                            length(certificate) <= max_certificate_bytes &&
+                            certificate_count < max_count &&
+                            total_bytes + length(certificate) <= max_total_bytes) {
                             certificate_count++
+                            total_bytes += length(certificate)
                             print "certificate_der_b64=" certificate
+                        } else if (length(certificate) > 0) {
+                            truncated = 1
                         }
                         certificate = ""
+                        certificate_oversize = 0
                         in_certificate = 0
                     } else {
                         gsub(/[[:space:]]/, "", line)
-                        certificate = certificate line
+                        if (length(certificate) + length(line) <= max_certificate_bytes)
+                            certificate = certificate line
+                        else {
+                            certificate_oversize = 1
+                            truncated = 1
+                        }
                     }
                 }
                 if (line ~ /<\/x-signature>/) {
@@ -548,154 +1166,542 @@ print_package_signature_section() {
             }
             END {
                 print "certificate_count=" certificate_count
+                if (truncated)
+                    print "certificates_truncated=true"
             }
-        '
+        ' "$toc_output_file"
     else
         print_kv "certificate_count" "0"
     fi
 }
 
 print_package_payload_section() {
-    [ "$TARGET_KIND" = "pkg" ] || return
+    local work_directory="$1"
+    local payload_output_file="$work_directory/payload-output"
+    local payload_limited_file="$work_directory/payload-limited"
+    local payload_count="0"
+    local payload_limited_count="0"
+    local payload_truncated="false"
+    local payload_status="ok"
+    local payload_error=""
 
     print_section "package_payload"
 
-    if ! command_exists "$PKGUTIL_PATH"; then
+    if ! run_bounded_package_command "$payload_output_file" \
+        "$MAX_PACKAGE_PAYLOAD_OUTPUT_BYTES" \
+        "$PKGUTIL_PATH" --payload-files "$CANONICAL_TARGET_PATH"; then
+        payload_status="partial"
+        payload_truncated="true"
+        case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
+        timeout)
+            payload_error="Package payload listing exceeded the safe time limit"
+            ;;
+        output_limit)
+            payload_error="Package payload listing exceeded the safe output limit"
+            ;;
+        *)
+            payload_error="Package payload listing could not be captured safely"
+            ;;
+        esac
+    elif [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -ne 0 ]; then
+        print_kv "pkgutil_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
         print_kv "status" "error"
-        print_kv "error" "pkgutil not found"
+        print_file_b64_kv "error_b64" "$payload_output_file"
         print_kv "file_count" "0"
+        print_kv "shown_file_count" "0"
+        print_kv "truncated" "false"
         return
     fi
 
-    PAYLOAD_OUTPUT=$("$PKGUTIL_PATH" --payload-files "$CANONICAL_TARGET_PATH" 2>&1)
-    PAYLOAD_STATUS="$?"
-    print_kv "pkgutil_exit_code" "$PAYLOAD_STATUS"
-
-    if [ "$PAYLOAD_STATUS" -ne 0 ]; then
+    print_kv "pkgutil_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
+    payload_count=$(bounded_nonempty_line_count "$payload_output_file" "$MAX_PACKAGE_PAYLOAD_FILES")
+    case "$payload_count" in
+    ''|*[!0-9]*)
         print_kv "status" "error"
-        print_kv "error_b64" "$(base64_value "$PAYLOAD_OUTPUT")"
+        print_kv "error" "Package payload listing could not be counted safely"
         print_kv "file_count" "0"
+        print_kv "shown_file_count" "0"
+        print_kv "truncated" "false"
         return
+        ;;
+    esac
+
+    "$AWK_PATH" -v max="$MAX_PACKAGE_PAYLOAD_FILES" \
+        'NF { count++; if (count <= max) print }' \
+        "$payload_output_file" > "$payload_limited_file" 2>/dev/null
+    payload_limited_count=$(bounded_nonempty_line_count "$payload_limited_file" "$MAX_PACKAGE_PAYLOAD_FILES")
+    case "$payload_limited_count" in
+    ''|*[!0-9]*) payload_limited_count="0" ;;
+    esac
+    if [ "$payload_count" -gt "$payload_limited_count" ]; then
+        payload_truncated="true"
     fi
 
-    PAYLOAD_COUNT=$(printf '%s\n' "$PAYLOAD_OUTPUT" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
-    PAYLOAD_LIMITED=$(printf '%s\n' "$PAYLOAD_OUTPUT" | "$AWK_PATH" -v max="$MAX_PACKAGE_PAYLOAD_FILES" 'NF { count++; if (count <= max) print }')
-    PAYLOAD_LIMITED_COUNT=$(printf '%s\n' "$PAYLOAD_LIMITED" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
-    PAYLOAD_TRUNCATED="false"
-    if [ "$PAYLOAD_COUNT" -gt "$PAYLOAD_LIMITED_COUNT" ]; then
-        PAYLOAD_TRUNCATED="true"
+    print_kv "status" "$payload_status"
+    if [ -n "$payload_error" ]; then
+        print_kv "error" "$(escape_value "$payload_error")"
     fi
+    print_kv "file_count" "$payload_count"
+    print_kv "shown_file_count" "$payload_limited_count"
+    print_kv "truncated" "$payload_truncated"
+    print_file_b64_kv "files_b64" "$payload_limited_file"
+}
 
-    print_kv "status" "ok"
-    print_kv "file_count" "$PAYLOAD_COUNT"
-    print_kv "shown_file_count" "$PAYLOAD_LIMITED_COUNT"
-    print_kv "truncated" "$PAYLOAD_TRUNCATED"
-    print_kv "files_b64" "$(base64_value "$PAYLOAD_LIMITED")"
+scan_limited_package_info_list() {
+    local expanded_directory="$1"
+
+    "$FIND_PATH" "$expanded_directory" -type f -name "PackageInfo" -print 2>/dev/null |
+        "$AWK_PATH" -v max="$((MAX_PACKAGE_INFO_FILES + 1))" \
+            'NF { count++; if (count <= max) print }' |
+        LC_ALL=C "$SORT_PATH"
+}
+
+write_limited_package_info_list() {
+    local expanded_directory="$1"
+    local output_file="$2"
+
+    if ! run_bounded_package_command "$output_file" \
+        "$MAX_PACKAGE_ARCHIVE_LIST_BYTES" \
+        scan_limited_package_info_list "$expanded_directory"; then
+        return 1
+    fi
+    [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -eq 0 ]
 }
 
 print_package_info_section_from_expanded_dir() {
-    EXPANDED_DIR="$1"
-    PACKAGE_INFO_FILES=$("$FIND_PATH" "$EXPANDED_DIR" -type f -name "PackageInfo" -print 2>/dev/null | "$SORT_PATH")
-    PACKAGE_INFO_COUNT=$(printf '%s\n' "$PACKAGE_INFO_FILES" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
-    FIRST_PACKAGE_INFO=$(printf '%s\n' "$PACKAGE_INFO_FILES" | first_non_empty_line)
+    local expanded_directory="$1"
+    local work_directory="$2"
+    local package_info_list="$work_directory/package-info-files"
+    local package_info_count="0"
+    local first_package_info=""
+    local package_info_size="0"
+    local package_info_truncated="false"
 
     print_section "package_info"
-    print_kv "expand_status" "ok"
-    print_kv "package_count" "$PACKAGE_INFO_COUNT"
-
-    if [ -n "$FIRST_PACKAGE_INFO" ] && [ -f "$FIRST_PACKAGE_INFO" ]; then
-        print_kv "identifier" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "identifier")")"
-        print_kv "version" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "version")")"
-        print_kv "install_location" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "install-location")")"
-        print_kv "auth" "$(escape_value "$(package_info_attribute "$FIRST_PACKAGE_INFO" "auth")")"
-        print_kv "package_info_path" "$(escape_value "${FIRST_PACKAGE_INFO#"$EXPANDED_DIR"/}")"
+    if ! write_limited_package_info_list "$expanded_directory" "$package_info_list"; then
+        print_kv "expand_status" "partial"
+        print_kv "expand_error" "Package metadata files could not be listed safely"
+        print_kv "package_count" "0"
+        return
     fi
+
+    package_info_count=$(bounded_nonempty_line_count "$package_info_list" "$MAX_PACKAGE_INFO_FILES")
+    case "$package_info_count" in
+    ''|*[!0-9]*) package_info_count="0" ;;
+    esac
+    if [ "$package_info_count" -gt "$MAX_PACKAGE_INFO_FILES" ]; then
+        package_info_truncated="true"
+    fi
+    first_package_info=$(first_non_empty_line < "$package_info_list")
+
+    print_kv "expand_status" "ok"
+    print_kv "package_count" "$package_info_count"
+    print_kv "truncated" "$package_info_truncated"
+
+    if [ -n "$first_package_info" ] && [ -f "$first_package_info" ]; then
+        package_info_size=$("$STAT_PATH" -f '%z' "$first_package_info" 2>/dev/null)
+        case "$package_info_size" in
+        ''|*[!0-9]*) package_info_size="0" ;;
+        esac
+        print_kv "identifier" "$(escape_value "$(package_info_attribute "$first_package_info" "identifier")")"
+        print_kv "version" "$(escape_value "$(package_info_attribute "$first_package_info" "version")")"
+        print_kv "install_location" "$(escape_value "$(package_info_attribute "$first_package_info" "install-location")")"
+        print_kv "auth" "$(escape_value "$(package_info_attribute "$first_package_info" "auth")")"
+        print_kv "package_info_path" "$(escape_value "${first_package_info#"$expanded_directory"/}")"
+        if [ "$package_info_size" -gt "$MAX_PACKAGE_INFO_BYTES" ]; then
+            print_kv "metadata_truncated" "true"
+        fi
+    fi
+}
+
+scan_limited_package_script_list() {
+    local expanded_directory="$1"
+
+    "$FIND_PATH" "$expanded_directory" -type f \
+        \( -path "*/Scripts/*" -o \
+           -name "preinstall" -o \
+           -name "postinstall" -o \
+           -name "preupgrade" -o \
+           -name "postupgrade" -o \
+           -name "InstallationCheck" -o \
+           -name "VolumeCheck" \) \
+        -print 2>/dev/null |
+        "$AWK_PATH" -v max="$((MAX_PACKAGE_SCRIPT_FILES + 1))" \
+            'NF { count++; if (count <= max) print }' |
+        LC_ALL=C "$SORT_PATH"
+}
+
+write_limited_package_script_list() {
+    local expanded_directory="$1"
+    local output_file="$2"
+
+    if ! run_bounded_package_command "$output_file" \
+        "$MAX_PACKAGE_ARCHIVE_LIST_BYTES" \
+        scan_limited_package_script_list "$expanded_directory"; then
+        return 1
+    fi
+    [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -eq 0 ]
 }
 
 print_package_scripts_sections_from_expanded_dir() {
-    EXPANDED_DIR="$1"
-    SCRIPT_FILES=$("$FIND_PATH" "$EXPANDED_DIR" -type f \( -path "*/Scripts/*" -o -name "preinstall" -o -name "postinstall" -o -name "preupgrade" -o -name "postupgrade" -o -name "InstallationCheck" -o -name "VolumeCheck" \) -print 2>/dev/null | "$SORT_PATH")
-    SCRIPT_COUNT=$(printf '%s\n' "$SCRIPT_FILES" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    local expanded_directory="$1"
+    local work_directory="$2"
+    local script_list="$work_directory/package-script-files"
+    local script_count="0"
 
     print_section "package_scripts"
-    print_kv "script_count" "$SCRIPT_COUNT"
+    if ! write_limited_package_script_list "$expanded_directory" "$script_list"; then
+        print_kv "script_count" "0"
+        print_kv "error" "Package script files could not be listed safely"
+        return
+    fi
 
-    printf '%s\n' "$SCRIPT_FILES" | while IFS= read -r SCRIPT_PATH; do
-        [ -n "$SCRIPT_PATH" ] || continue
-        [ -f "$SCRIPT_PATH" ] || continue
+    script_count=$(bounded_nonempty_line_count "$script_list" "$MAX_PACKAGE_SCRIPT_FILES")
+    case "$script_count" in
+    ''|*[!0-9]*) script_count="0" ;;
+    esac
+    print_kv "script_count" "$script_count"
+    if [ "$script_count" -gt "$MAX_PACKAGE_SCRIPT_FILES" ]; then
+        print_kv "truncated" "true"
+    else
+        print_kv "truncated" "false"
+    fi
 
-        RELATIVE_SCRIPT_PATH="${SCRIPT_PATH#"$EXPANDED_DIR"/}"
-        SCRIPT_SIZE=$("$WC_PATH" -c < "$SCRIPT_PATH" 2>/dev/null | "$TR_PATH" -d ' ')
-        [ -n "$SCRIPT_SIZE" ] || SCRIPT_SIZE="0"
-        SCRIPT_TRUNCATED="false"
-        if [ "$SCRIPT_SIZE" -gt "$MAX_PACKAGE_SCRIPT_BYTES" ]; then
-            SCRIPT_TRUNCATED="true"
-        fi
+    "$AWK_PATH" -v max="$MAX_PACKAGE_SCRIPT_FILES" \
+        'NF { count++; if (count <= max) print }' "$script_list" |
+    (
+        total_script_bytes=0
+        while IFS= read -r script_path; do
+            [ -n "$script_path" ] || continue
+            [ -f "$script_path" ] || continue
 
-        print_section "package_script"
-        print_kv "relative_path" "$(escape_value "$RELATIVE_SCRIPT_PATH")"
-        print_kv "size_bytes" "$SCRIPT_SIZE"
-        print_kv "truncated" "$SCRIPT_TRUNCATED"
-        print_kv "content_b64" "$("$HEAD_PATH" -c "$MAX_PACKAGE_SCRIPT_BYTES" "$SCRIPT_PATH" 2>/dev/null | "$BASE64_PATH" | "$TR_PATH" -d '\n')"
-    done
+            relative_script_path="${script_path#"$expanded_directory"/}"
+            script_size=$("$STAT_PATH" -f '%z' "$script_path" 2>/dev/null)
+            case "$script_size" in
+            ''|*[!0-9]*) script_size="0" ;;
+            esac
+
+            remaining_script_bytes=$((MAX_PACKAGE_TOTAL_SCRIPT_BYTES - total_script_bytes))
+            captured_script_bytes="$MAX_PACKAGE_SCRIPT_BYTES"
+            if [ "$captured_script_bytes" -gt "$remaining_script_bytes" ]; then
+                captured_script_bytes="$remaining_script_bytes"
+            fi
+            if [ "$captured_script_bytes" -gt "$script_size" ]; then
+                captured_script_bytes="$script_size"
+            fi
+            if [ "$captured_script_bytes" -lt 0 ]; then
+                captured_script_bytes=0
+            fi
+            script_truncated="false"
+            if [ "$captured_script_bytes" -lt "$script_size" ]; then
+                script_truncated="true"
+            fi
+
+            print_section "package_script"
+            print_kv "relative_path" "$(escape_value "$relative_script_path")"
+            print_kv "size_bytes" "$script_size"
+            print_kv "truncated" "$script_truncated"
+            printf 'content_b64='
+            if [ "$captured_script_bytes" -gt 0 ]; then
+                "$HEAD_PATH" -c "$captured_script_bytes" "$script_path" 2>/dev/null |
+                    "$BASE64_PATH" |
+                    "$TR_PATH" -d '\n'
+            fi
+            printf '\n'
+            total_script_bytes=$((total_script_bytes + captured_script_bytes))
+        done
+    )
+}
+
+print_package_expansion_error_sections() {
+    local message="$1"
+    local output_file="${2:-}"
+
+    print_section "package_info"
+    print_kv "expand_status" "error"
+    print_kv "package_count" "0"
+    if [ -n "$message" ]; then
+        print_kv "expand_error" "$(escape_value "$message")"
+    elif [ -n "$output_file" ]; then
+        print_file_b64_kv "expand_error_b64" "$output_file"
+    else
+        print_kv "expand_error" "Package expansion failed"
+    fi
+    print_section "package_scripts"
+    print_kv "script_count" "0"
+    print_kv "truncated" "false"
+}
+
+legacy_package_directory_is_safe() {
+    local package_directory="$1"
+    local work_directory="$2"
+    local entry_list_file="$work_directory/legacy-entry-list"
+    local size_output_file="$work_directory/legacy-size-output"
+    local package_entries="0"
+    local package_bytes="0"
+
+    LEGACY_PACKAGE_ERROR=""
+    if ! run_bounded_package_command "$entry_list_file" \
+        "$MAX_PACKAGE_ARCHIVE_LIST_BYTES" \
+        "$FIND_PATH" "$package_directory" -mindepth 1 -print; then
+        case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
+        timeout)
+            LEGACY_PACKAGE_ERROR="Package directory listing exceeded the safe time limit"
+            ;;
+        output_limit)
+            LEGACY_PACKAGE_ERROR="Package directory listing exceeded the safe output limit"
+            ;;
+        *)
+            LEGACY_PACKAGE_ERROR="Package directory listing could not be captured safely"
+            ;;
+        esac
+        return 1
+    fi
+    if [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -ne 0 ]; then
+        LEGACY_PACKAGE_ERROR="Package directory entries could not be listed safely"
+        return 1
+    fi
+    package_entries=$(bounded_nonempty_line_count \
+        "$entry_list_file" \
+        "$MAX_PACKAGE_EXPANDED_ENTRIES")
+    if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+        LEGACY_PACKAGE_ERROR="Package analysis exceeded the safe time limit"
+        return 1
+    fi
+    if ! is_nonnegative_integer "$package_entries"; then
+        LEGACY_PACKAGE_ERROR="Package directory safety limits could not be verified"
+        return 1
+    fi
+    if [ "$package_entries" -gt "$MAX_PACKAGE_EXPANDED_ENTRIES" ]; then
+        LEGACY_PACKAGE_ERROR="Package directory contains too many files"
+        return 1
+    fi
+
+    if ! run_bounded_package_command "$size_output_file" \
+        "$MAX_PACKAGE_PROBE_OUTPUT_BYTES" \
+        "$DU_PATH" -sk "$package_directory"; then
+        case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
+        timeout)
+            LEGACY_PACKAGE_ERROR="Package directory size check exceeded the safe time limit"
+            ;;
+        output_limit)
+            LEGACY_PACKAGE_ERROR="Package directory size check exceeded the safe output limit"
+            ;;
+        *)
+            LEGACY_PACKAGE_ERROR="Package directory size could not be captured safely"
+            ;;
+        esac
+        return 1
+    fi
+    if [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -ne 0 ]; then
+        LEGACY_PACKAGE_ERROR="Package directory size could not be verified safely"
+        return 1
+    fi
+    package_bytes=$("$AWK_PATH" \
+        'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f\n", $1 * 1024; found = 1 } END { if (!found) exit 1 }' \
+        "$size_output_file" 2>/dev/null)
+    if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+        LEGACY_PACKAGE_ERROR="Package analysis exceeded the safe time limit"
+        return 1
+    fi
+    if ! is_nonnegative_integer "$package_bytes"; then
+        LEGACY_PACKAGE_ERROR="Package directory safety limits could not be verified"
+        return 1
+    fi
+    if [ "$package_bytes" -gt "$MAX_PACKAGE_EXPANDED_BYTES" ]; then
+        LEGACY_PACKAGE_ERROR="Package directory exceeded the safe size limit"
+        return 1
+    fi
+    return 0
+}
+
+preflight_flat_package_archive() {
+    local work_directory="$1"
+    local archive_list_file="$work_directory/archive-list"
+    local archive_entry_count="0"
+
+    PACKAGE_PREFLIGHT_ERROR=""
+    PACKAGE_PREFLIGHT_OUTPUT_FILE=""
+    if [ ! -f "$CANONICAL_TARGET_PATH" ]; then
+        PACKAGE_PREFLIGHT_ERROR="The package is not a flat installer archive"
+        return 1
+    fi
+    if ! run_bounded_package_command "$archive_list_file" \
+        "$MAX_PACKAGE_ARCHIVE_LIST_BYTES" \
+        "$XAR_PATH" -tf "$CANONICAL_TARGET_PATH"; then
+        case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
+        timeout)
+            PACKAGE_PREFLIGHT_ERROR="Package archive listing exceeded the safe time limit"
+            ;;
+        output_limit)
+            PACKAGE_PREFLIGHT_ERROR="Package archive listing exceeded the safe output limit"
+            ;;
+        *)
+            PACKAGE_PREFLIGHT_ERROR="Package archive listing could not be captured safely"
+            ;;
+        esac
+        return 1
+    fi
+    if [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -ne 0 ]; then
+        PACKAGE_PREFLIGHT_OUTPUT_FILE="$archive_list_file"
+        return 1
+    fi
+
+    archive_entry_count=$(bounded_nonempty_line_count "$archive_list_file" "$MAX_PACKAGE_ARCHIVE_ENTRIES")
+    case "$archive_entry_count" in
+    ''|*[!0-9]*)
+        PACKAGE_PREFLIGHT_ERROR="Package archive entries could not be counted safely"
+        return 1
+        ;;
+    esac
+    if [ "$archive_entry_count" -gt "$MAX_PACKAGE_ARCHIVE_ENTRIES" ]; then
+        PACKAGE_PREFLIGHT_ERROR="Package archive contains too many entries"
+        return 1
+    fi
+    return 0
 }
 
 print_package_contents_sections() {
-    [ "$TARGET_KIND" = "pkg" ] || return
+    local work_directory="$1"
 
-    print_package_payload_section
-
-    if ! command_exists "$PKGUTIL_PATH"; then
-        print_section "package_info"
-        print_kv "expand_status" "error"
-        print_kv "expand_error" "pkgutil not found"
+    if ! command_exists "$PKGUTIL_PATH" ||
+       ! command_exists "$XAR_PATH" ||
+       ! command_exists "$FIND_PATH" ||
+       ! command_exists "$SORT_PATH" ||
+       ! command_exists "$HEAD_PATH" ||
+       ! command_exists "$STAT_PATH" ||
+       ! command_exists "$DU_PATH" ||
+       ! command_exists "$DF_PATH" ||
+       ! command_exists "$PKILL_PATH" ||
+       ! command_exists "$SLEEP_PATH"; then
+        print_section "package_payload"
+        print_kv "status" "error"
+        print_kv "error" "Required package inspection tools are not available"
+        print_kv "file_count" "0"
+        print_kv "shown_file_count" "0"
+        print_kv "truncated" "false"
+        print_package_expansion_error_sections "Required package inspection tools are not available"
         return
     fi
-    if ! command_exists "$MKTEMP_PATH"; then
-        print_section "package_info"
-        print_kv "expand_status" "error"
-        print_kv "expand_error" "mktemp not found"
-        return
-    fi
-    if ! command_exists "$FIND_PATH" || ! command_exists "$SORT_PATH" || ! command_exists "$RM_PATH" || ! command_exists "$HEAD_PATH"; then
-        print_section "package_info"
-        print_kv "expand_status" "error"
-        print_kv "expand_error" "Required package inspection tools are not available"
-        return
-    fi
 
-    PACKAGE_EXPAND_PARENT=$("$MKTEMP_PATH" -d "${TMPDIR:-/tmp}/${SCRIPT_NAME}.pkg.XXXXXX" 2>/dev/null)
-    if [ -z "$PACKAGE_EXPAND_PARENT" ] || [ ! -d "$PACKAGE_EXPAND_PARENT" ]; then
-        print_section "package_info"
-        print_kv "expand_status" "error"
-        print_kv "expand_error" "Could not create package inspection directory"
-        return
-    fi
-    PACKAGE_EXPAND_DIR="$PACKAGE_EXPAND_PARENT/expanded"
+    PACKAGE_EXPAND_DIR="$work_directory/expanded"
+    PACKAGE_EXPAND_OUTPUT_FILE="$work_directory/expand-output"
 
-    cleanup_package_expand_dir() {
-        if [ -n "${PACKAGE_EXPAND_PARENT:-}" ] && [ -d "$PACKAGE_EXPAND_PARENT" ]; then
-            "$RM_PATH" -rf "$PACKAGE_EXPAND_PARENT" 2>/dev/null || true
+    print_package_payload_section "$work_directory"
+
+    if [ -d "$CANONICAL_TARGET_PATH" ]; then
+        if legacy_package_directory_is_safe \
+            "$CANONICAL_TARGET_PATH" \
+            "$work_directory"; then
+            print_package_info_section_from_expanded_dir \
+                "$CANONICAL_TARGET_PATH" \
+                "$work_directory"
+            print_package_scripts_sections_from_expanded_dir \
+                "$CANONICAL_TARGET_PATH" \
+                "$work_directory"
+        else
+            print_package_expansion_error_sections "$LEGACY_PACKAGE_ERROR"
         fi
-    }
-    trap cleanup_package_expand_dir EXIT
-    trap 'cleanup_package_expand_dir; exit 130' HUP INT TERM
-
-    EXPAND_OUTPUT=$("$PKGUTIL_PATH" --expand "$CANONICAL_TARGET_PATH" "$PACKAGE_EXPAND_DIR" 2>&1)
-    EXPAND_STATUS="$?"
-    if [ "$EXPAND_STATUS" -ne 0 ]; then
-        print_section "package_info"
-        print_kv "expand_status" "error"
-        print_kv "expand_error_b64" "$(base64_value "$EXPAND_OUTPUT")"
-        cleanup_package_expand_dir
-        trap - EXIT HUP INT TERM
         return
     fi
 
-    print_package_info_section_from_expanded_dir "$PACKAGE_EXPAND_DIR"
-    print_package_scripts_sections_from_expanded_dir "$PACKAGE_EXPAND_DIR"
+    if ! preflight_flat_package_archive "$work_directory"; then
+        print_package_expansion_error_sections \
+            "$PACKAGE_PREFLIGHT_ERROR" \
+            "$PACKAGE_PREFLIGHT_OUTPUT_FILE"
+        return
+    fi
 
-    cleanup_package_expand_dir
+    if ! run_monitored_package_expand \
+        "$PACKAGE_EXPAND_OUTPUT_FILE" \
+        "$PACKAGE_EXPAND_DIR" \
+        "$work_directory"; then
+        print_package_expansion_error_sections "$PACKAGE_EXPAND_FAILURE"
+        return
+    fi
+    if [ "$PACKAGE_EXPAND_STATUS" -ne 0 ]; then
+        print_package_expansion_error_sections "" "$PACKAGE_EXPAND_OUTPUT_FILE"
+        return
+    fi
+
+    print_package_info_section_from_expanded_dir \
+        "$PACKAGE_EXPAND_DIR" \
+        "$work_directory"
+    print_package_scripts_sections_from_expanded_dir \
+        "$PACKAGE_EXPAND_DIR" \
+        "$work_directory"
+}
+
+print_unavailable_package_analysis_sections() {
+    local message="$1"
+
+    print_section "package_signature"
+    print_kv "package_signature_status" "unknown"
+    print_kv "pkgutil_status" "$(escape_value "$message")"
+    print_kv "certificate_count" "0"
+    print_section "package_payload"
+    print_kv "status" "error"
+    print_kv "error" "$(escape_value "$message")"
+    print_kv "file_count" "0"
+    print_kv "shown_file_count" "0"
+    print_kv "truncated" "false"
+    print_package_expansion_error_sections "$message"
+    print_section "notarization"
+    print_kv "spctl_exit_code" "124"
+    print_kv "spctl_error" "$(escape_value "$message")"
+    print_kv "notarization_status" "could_not_verify"
+}
+
+cleanup_package_analysis_work_dir() {
+    if [ -n "${PACKAGE_ACTIVE_PROBE_PROCESS_ID:-}" ] &&
+       kill -0 "$PACKAGE_ACTIVE_PROBE_PROCESS_ID" >/dev/null 2>&1; then
+        terminate_package_process "$PACKAGE_ACTIVE_PROBE_PROCESS_ID"
+    fi
+    PACKAGE_ACTIVE_PROBE_PROCESS_ID=""
+    if [ -n "${PACKAGE_ACTIVE_PROCESS_ID:-}" ] &&
+       kill -0 "$PACKAGE_ACTIVE_PROCESS_ID" >/dev/null 2>&1; then
+        terminate_package_process "$PACKAGE_ACTIVE_PROCESS_ID"
+    fi
+    PACKAGE_ACTIVE_PROCESS_ID=""
+    if [ -n "${PACKAGE_WORK_PARENT:-}" ] &&
+       [ -d "$PACKAGE_WORK_PARENT" ]; then
+        "$RM_PATH" -rf "$PACKAGE_WORK_PARENT" 2>/dev/null || true
+    fi
+    PACKAGE_WORK_PARENT=""
+}
+
+print_package_analysis_sections() {
+    PACKAGE_ANALYSIS_DEADLINE=$((SECONDS + MAX_PACKAGE_ANALYSIS_SECONDS))
+    PACKAGE_ACTIVE_PROCESS_ID=""
+    PACKAGE_ACTIVE_PROBE_PROCESS_ID=""
+    PACKAGE_WORK_PARENT=""
+
+    if ! command_exists "$MKTEMP_PATH" ||
+       ! command_exists "$RM_PATH" ||
+       ! command_exists "$STAT_PATH" ||
+       ! command_exists "$PKILL_PATH" ||
+       ! command_exists "$SLEEP_PATH"; then
+        print_unavailable_package_analysis_sections \
+            "Required bounded package inspection tools are not available"
+        return
+    fi
+
+    PACKAGE_WORK_PARENT=$("$MKTEMP_PATH" -d \
+        "${TMPDIR:-/tmp}/${SCRIPT_NAME}.pkg.XXXXXX" 2>/dev/null)
+    if [ -z "$PACKAGE_WORK_PARENT" ] || [ ! -d "$PACKAGE_WORK_PARENT" ]; then
+        print_unavailable_package_analysis_sections \
+            "Could not create package inspection directory"
+        return
+    fi
+
+    trap cleanup_package_analysis_work_dir EXIT
+    trap 'cleanup_package_analysis_work_dir; exit 130' HUP INT TERM
+
+    print_package_signature_section "$PACKAGE_WORK_PARENT"
+    print_package_contents_sections "$PACKAGE_WORK_PARENT"
+    print_bounded_package_notarization_section "$PACKAGE_WORK_PARENT"
+
+    cleanup_package_analysis_work_dir
     trap - EXIT HUP INT TERM
 }
 
@@ -706,41 +1712,46 @@ cmd_inspect() {
 
     resolve_target_identity "$1"
     print_target_section
-    print_package_signature_section
-    print_package_contents_sections
+    if [ "$TARGET_KIND" = "pkg" ]; then
+        print_package_analysis_sections
+    else
+        print_section "notarization"
 
-    print_section "notarization"
+        SPCTL_OUTPUT=$("$SPCTL_PATH" --assess --type "$SPCTL_TYPE" --verbose=4 "$CANONICAL_TARGET_PATH" 2>&1)
+        SPCTL_STATUS="$?"
+        SPCTL_SOURCE=$(printf '%s\n' "$SPCTL_OUTPUT" | "$AWK_PATH" -F'source=' '/source=/{print $2; exit}' | "$SED_PATH" 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        NOTARIZATION_STATUS=$(notarization_status_from_spctl "$SPCTL_STATUS" "$SPCTL_SOURCE" "$SPCTL_OUTPUT")
 
-    SPCTL_OUTPUT=$("$SPCTL_PATH" --assess --type "$SPCTL_TYPE" --verbose=4 "$CANONICAL_TARGET_PATH" 2>&1)
-    SPCTL_STATUS="$?"
-    SPCTL_SOURCE=$(printf '%s\n' "$SPCTL_OUTPUT" | "$AWK_PATH" -F'source=' '/source=/{print $2; exit}' | "$SED_PATH" 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    NOTARIZATION_STATUS=$(notarization_status_from_spctl "$SPCTL_STATUS" "$SPCTL_SOURCE" "$SPCTL_OUTPUT")
-
-    print_kv "spctl_exit_code" "$SPCTL_STATUS"
-    print_kv "spctl_output_b64" "$(base64_value "$SPCTL_OUTPUT")"
-    if [ -n "$SPCTL_SOURCE" ]; then
-        print_kv "spctl_source" "$(escape_value "$SPCTL_SOURCE")"
+        print_kv "spctl_exit_code" "$SPCTL_STATUS"
+        print_kv "spctl_output_b64" "$(base64_value "$SPCTL_OUTPUT")"
+        if [ -n "$SPCTL_SOURCE" ]; then
+            print_kv "spctl_source" "$(escape_value "$SPCTL_SOURCE")"
+        fi
+        print_kv "notarization_status" "$NOTARIZATION_STATUS"
     fi
-    print_kv "notarization_status" "$NOTARIZATION_STATUS"
 
     print_section "done"
     print_kv "status" "ok"
     exit 0
 }
 
-# ---- open-main-app command -------------------------------------------------
+# ---- external open commands -----------------------------------------------
+
+print_open_action_result() {
+    print_section "$1"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$2"
+    print_kv "message" "$(escape_value "${3:-}")"
+    if [ "${4:-}" != "" ]; then
+        print_kv "app_path" "$(escape_value "$4")"
+    fi
+    if [ "${5:-}" != "" ]; then
+        print_kv "target_path" "$(escape_value "$5")"
+    fi
+}
 
 print_open_main_app_result() {
-    print_section "open_main_app"
-    print_kv "script_version" "$SCRIPT_VERSION"
-    print_kv "status" "$1"
-    print_kv "message" "$(escape_value "${2:-}")"
-    if [ "${3:-}" != "" ]; then
-        print_kv "app_path" "$(escape_value "$3")"
-    fi
-    if [ "${4:-}" != "" ]; then
-        print_kv "target_path" "$(escape_value "$4")"
-    fi
+    print_open_action_result "open_main_app" "$@"
 }
 
 print_open_main_app_error_and_exit() {
@@ -789,13 +1800,17 @@ cmd_open_main_app() {
 
     resolve_fixed_main_app "$CANONICAL_TARGET_PATH"
 
+    TARGET_PARENT_PATH="${CANONICAL_TARGET_PATH%/*}"
+    if [ -z "$TARGET_PARENT_PATH" ] || [ "$TARGET_PARENT_PATH" = "/" ]; then
+        print_open_main_app_error_and_exit "Targets directly inside the filesystem root are not supported" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+    if [ ! -d "$TARGET_PARENT_PATH" ]; then
+        print_open_main_app_error_and_exit "Target does not have a usable parent folder" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
     LOWER_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
     case "$LOWER_TARGET_PATH" in
     *.app)
-        TARGET_PARENT_PATH="${CANONICAL_TARGET_PATH%/*}"
-        if [ -z "$TARGET_PARENT_PATH" ] || [ "$TARGET_PARENT_PATH" = "/" ]; then
-            print_open_main_app_error_and_exit "App targets directly inside the filesystem root are not supported" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
-        fi
         TARGET_MARKER_PATH="$CANONICAL_TARGET_PATH/Contents"
         if [ ! -d "$TARGET_MARKER_PATH" ]; then
             TARGET_MARKER_PATH="$CANONICAL_TARGET_PATH/Wrapper"
@@ -806,7 +1821,12 @@ cmd_open_main_app() {
         "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_MARKER_PATH" >/dev/null 2>&1
         ;;
     *)
-        "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" >/dev/null 2>&1
+        TARGET_TOKEN=$(base64url_value "$CANONICAL_TARGET_PATH")
+        if [ -z "$TARGET_TOKEN" ]; then
+            print_open_main_app_error_and_exit "Could not encode target path" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+        fi
+        TARGET_ACTION_URL="apptrustpreview://open-file?target=$TARGET_TOKEN"
+        "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_ACTION_URL" >/dev/null 2>&1
         ;;
     esac
     OPEN_STATUS="$?"
@@ -815,6 +1835,65 @@ cmd_open_main_app() {
     fi
 
     print_open_main_app_result "ok" "App Trust Preview open request sent" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH"
+    exit 0
+}
+
+print_open_with_app_result() {
+    print_open_action_result "open_with_app" "$@"
+}
+
+print_open_with_app_error_and_exit() {
+    print_open_with_app_result "error" "$1" "${2:-}" "${3:-}"
+    exit "${4:-2}"
+}
+
+cmd_open_with_app() {
+    command_exists "$OPEN_PATH" ||
+        print_open_with_app_error_and_exit "open not found" "$OPEN_PATH" "" 3
+
+    APPLICATION_PATH="$1"
+    TARGET_PATH="$2"
+    if [ ! -d "$APPLICATION_PATH" ]; then
+        print_open_with_app_error_and_exit "Viewer application does not exist" "$APPLICATION_PATH" "$TARGET_PATH" 2
+    fi
+    path_has_extension "$APPLICATION_PATH" "app" ||
+        print_open_with_app_error_and_exit "Viewer path is not an app bundle" "$APPLICATION_PATH" "$TARGET_PATH" 2
+    if [ ! -e "$TARGET_PATH" ]; then
+        print_open_with_app_error_and_exit "Target path does not exist" "$APPLICATION_PATH" "$TARGET_PATH" 2
+    fi
+
+    CANONICAL_APPLICATION_PATH=$(canonical_app_path "$APPLICATION_PATH")
+    CANONICAL_TARGET_PATH=$(canonical_target_path "$TARGET_PATH")
+    if [ -z "$CANONICAL_APPLICATION_PATH" ]; then
+        print_open_with_app_error_and_exit "Could not resolve viewer application path" "$APPLICATION_PATH" "$TARGET_PATH" 2
+    fi
+    if [ -z "$CANONICAL_TARGET_PATH" ]; then
+        print_open_with_app_error_and_exit "Could not resolve target path" "$CANONICAL_APPLICATION_PATH" "$TARGET_PATH" 2
+    fi
+
+    APPLICATION_INFO_PLIST="$CANONICAL_APPLICATION_PATH/Contents/Info.plist"
+    if [ ! -f "$APPLICATION_INFO_PLIST" ]; then
+        print_open_with_app_error_and_exit "Viewer application Info.plist was not found" "$CANONICAL_APPLICATION_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+    APPLICATION_BUNDLE_ID=$(trim_whitespace "$(extract_bundle_id "$APPLICATION_INFO_PLIST")")
+    APPLICATION_EXECUTABLE=$(trim_whitespace "$(extract_bundle_executable "$APPLICATION_INFO_PLIST")")
+    case "$APPLICATION_EXECUTABLE" in
+    ""|.|..|*/*)
+        print_open_with_app_error_and_exit "Viewer application bundle has an invalid executable name" "$CANONICAL_APPLICATION_PATH" "$CANONICAL_TARGET_PATH" 2
+        ;;
+    esac
+    if [ -z "$APPLICATION_BUNDLE_ID" ] ||
+       [ ! -x "$CANONICAL_APPLICATION_PATH/Contents/MacOS/$APPLICATION_EXECUTABLE" ]; then
+        print_open_with_app_error_and_exit "Viewer application bundle is incomplete" "$CANONICAL_APPLICATION_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    "$OPEN_PATH" -a "$CANONICAL_APPLICATION_PATH" "$CANONICAL_TARGET_PATH" >/dev/null 2>&1
+    OPEN_STATUS="$?"
+    if [ "$OPEN_STATUS" -ne 0 ]; then
+        print_open_with_app_error_and_exit "open could not send the target to the viewer application" "$CANONICAL_APPLICATION_PATH" "$CANONICAL_TARGET_PATH" 2
+    fi
+
+    print_open_with_app_result "ok" "Open request sent" "$CANONICAL_APPLICATION_PATH" "$CANONICAL_TARGET_PATH"
     exit 0
 }
 
@@ -970,7 +2049,219 @@ cmd_detach_dmg_mounts() {
     exit 0
 }
 
+# ---- disk image identity and Trash commands -------------------------------
+
+print_dmg_identity_result() {
+    print_section "dmg_identity"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "identity" "$(escape_value "$3")"
+    fi
+}
+
+print_dmg_identity_error_and_exit() {
+    print_dmg_identity_result "error" "$1" ""
+    exit "${2:-2}"
+}
+
+resolve_disk_image_for_file_operation() {
+    local disk_image_path="$1"
+
+    if [ ! -f "$disk_image_path" ] || [ -L "$disk_image_path" ]; then
+        return 1
+    fi
+    path_has_extension "$disk_image_path" "dmg" || return 1
+
+    CANONICAL_DISK_IMAGE_PATH=$(canonical_target_path "$disk_image_path")
+    [ -n "$CANONICAL_DISK_IMAGE_PATH" ] &&
+        [ -f "$CANONICAL_DISK_IMAGE_PATH" ] &&
+        [ ! -L "$CANONICAL_DISK_IMAGE_PATH" ]
+}
+
+disk_image_file_identity() {
+    local disk_image_path="$1"
+    # Nanosecond ctime detects in-place or metadata changes even if another
+    # process restores mtime and preserves the inode and byte count.
+    LC_ALL=C "$STAT_PATH" -f "%d:%i:%z:%.9Fm:%.9Fc" "$disk_image_path" 2>/dev/null
+}
+
+disk_image_identity_is_valid() {
+    printf '%s\n' "$1" | "$GREP_PATH" -Eq '^[0-9]+:[0-9]+:[0-9]+:[0-9]+\.[0-9]{9}:[0-9]+\.[0-9]{9}$'
+}
+
+require_matching_disk_image_identity() {
+    local expected_identity="$1"
+    local actual_identity=""
+
+    resolve_disk_image_for_file_operation "$CANONICAL_DISK_IMAGE_PATH" ||
+        print_dmg_trash_error_and_exit "The disk image changed after confirmation" "$CANONICAL_DISK_IMAGE_PATH" 2
+    actual_identity=$(disk_image_file_identity "$CANONICAL_DISK_IMAGE_PATH")
+    if ! disk_image_identity_is_valid "$actual_identity" ||
+       [ "$actual_identity" != "$expected_identity" ]; then
+        print_dmg_trash_error_and_exit "The disk image changed after confirmation" "$CANONICAL_DISK_IMAGE_PATH" 2
+    fi
+}
+
+cmd_disk_image_identity() {
+    command_exists "$STAT_PATH" ||
+        print_dmg_identity_error_and_exit "stat not found" 3
+
+    if ! resolve_disk_image_for_file_operation "$1"; then
+        print_dmg_identity_error_and_exit "Target is not a regular disk image" 2
+    fi
+
+    DISK_IMAGE_IDENTITY=$(disk_image_file_identity "$CANONICAL_DISK_IMAGE_PATH")
+    if ! disk_image_identity_is_valid "$DISK_IMAGE_IDENTITY"; then
+        print_dmg_identity_error_and_exit "Could not identify the disk image" 2
+    fi
+
+    print_dmg_identity_result "ok" "Disk image identity captured" "$DISK_IMAGE_IDENTITY"
+    exit 0
+}
+
+print_dmg_trash_result() {
+    print_section "dmg_trash"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "trash_path" "$(escape_value "$3")"
+    fi
+}
+
+print_dmg_trash_error_and_exit() {
+    print_dmg_trash_result "error" "$1" "${2:-}"
+    exit "${3:-2}"
+}
+
+cmd_trash_disk_image() {
+    DISK_IMAGE_PATH="$1"
+    EXPECTED_DISK_IMAGE_IDENTITY="$2"
+    if ! disk_image_identity_is_valid "$EXPECTED_DISK_IMAGE_IDENTITY"; then
+        print_dmg_trash_error_and_exit "Disk image identity is not valid" "$DISK_IMAGE_PATH" 2
+    fi
+    if ! resolve_disk_image_for_file_operation "$DISK_IMAGE_PATH"; then
+        print_dmg_trash_error_and_exit "Could not resolve disk image path" "$DISK_IMAGE_PATH" 2
+    fi
+    require_matching_disk_image_identity "$EXPECTED_DISK_IMAGE_IDENTITY"
+
+    if command_exists "$TRASH_PATH"; then
+        require_matching_disk_image_identity "$EXPECTED_DISK_IMAGE_IDENTITY"
+        TRASH_OUTPUT=$("$TRASH_PATH" -s "$CANONICAL_DISK_IMAGE_PATH" 2>&1)
+        TRASH_STATUS="$?"
+        if [ "$TRASH_STATUS" -eq 0 ] &&
+           [ ! -e "$CANONICAL_DISK_IMAGE_PATH" ] &&
+           [ ! -L "$CANONICAL_DISK_IMAGE_PATH" ]; then
+            print_dmg_trash_result "ok" "Disk image moved to Trash" ""
+            exit 0
+        fi
+
+        TRASH_MESSAGE=$(printf '%s\n' "$TRASH_OUTPUT" | first_non_empty_line)
+        if [ -z "$TRASH_MESSAGE" ]; then
+            TRASH_MESSAGE="Could not move the disk image to the Trash"
+        fi
+        print_dmg_trash_error_and_exit "$TRASH_MESSAGE" "$CANONICAL_DISK_IMAGE_PATH" 2
+    fi
+
+    command_exists "$MV_PATH" ||
+        print_dmg_trash_error_and_exit "mv not found" "$MV_PATH" 3
+    command_exists "$MKDIR_PATH" ||
+        print_dmg_trash_error_and_exit "mkdir not found" "$MKDIR_PATH" 3
+    command_exists "$CHMOD_PATH" ||
+        print_dmg_trash_error_and_exit "chmod not found" "$CHMOD_PATH" 3
+    command_exists "$STAT_PATH" ||
+        print_dmg_trash_error_and_exit "stat not found" "$STAT_PATH" 3
+    command_exists "$DF_PATH" ||
+        print_dmg_trash_error_and_exit "df not found" "$DF_PATH" 3
+    command_exists "$ID_PATH" ||
+        print_dmg_trash_error_and_exit "id not found" "$ID_PATH" 3
+
+    HOME_TRASH_PATH="${HOME}/.Trash"
+    if [ ! -d "$HOME_TRASH_PATH" ]; then
+        "$MKDIR_PATH" -p "$HOME_TRASH_PATH" 2>/dev/null ||
+            print_dmg_trash_error_and_exit "Could not locate the user's Trash folder" "$HOME_TRASH_PATH" 2
+        "$CHMOD_PATH" 700 "$HOME_TRASH_PATH" 2>/dev/null ||
+            print_dmg_trash_error_and_exit "Could not prepare the user's Trash folder" "$HOME_TRASH_PATH" 2
+    fi
+
+    SOURCE_DEVICE=$("$STAT_PATH" -f "%d" "$CANONICAL_DISK_IMAGE_PATH" 2>/dev/null || true)
+    HOME_TRASH_DEVICE=$("$STAT_PATH" -f "%d" "$HOME_TRASH_PATH" 2>/dev/null || true)
+    if [ -z "$SOURCE_DEVICE" ] || [ -z "$HOME_TRASH_DEVICE" ]; then
+        print_dmg_trash_error_and_exit "Could not identify the disk image volume" "$CANONICAL_DISK_IMAGE_PATH" 2
+    fi
+
+    if [ "$SOURCE_DEVICE" = "$HOME_TRASH_DEVICE" ]; then
+        DESTINATION_TRASH_PATH="$HOME_TRASH_PATH"
+    else
+        DF_LINE=$("$DF_PATH" -P "$CANONICAL_DISK_IMAGE_PATH" 2>/dev/null | "$SED_PATH" -n '2p')
+        MOUNT_PATH=""
+        read -r _ _ _ _ _ MOUNT_PATH <<< "$DF_LINE"
+        if [ -z "$MOUNT_PATH" ] || [ ! -d "$MOUNT_PATH" ]; then
+            print_dmg_trash_error_and_exit "Could not locate the disk image volume's Trash folder" "$CANONICAL_DISK_IMAGE_PATH" 2
+        fi
+
+        VOLUME_TRASH_ROOT="$MOUNT_PATH/.Trashes"
+        if [ ! -d "$VOLUME_TRASH_ROOT" ]; then
+            print_dmg_trash_error_and_exit "The disk image volume does not provide a Trash folder" "$VOLUME_TRASH_ROOT" 2
+        fi
+
+        USER_ID=$("$ID_PATH" -u 2>/dev/null || true)
+        if [ -z "$USER_ID" ]; then
+            print_dmg_trash_error_and_exit "Could not identify the current user" "$CANONICAL_DISK_IMAGE_PATH" 2
+        fi
+        DESTINATION_TRASH_PATH="$VOLUME_TRASH_ROOT/$USER_ID"
+        if [ ! -d "$DESTINATION_TRASH_PATH" ]; then
+            "$MKDIR_PATH" -p "$DESTINATION_TRASH_PATH" 2>/dev/null ||
+                print_dmg_trash_error_and_exit "Could not prepare the volume's Trash folder" "$DESTINATION_TRASH_PATH" 2
+            "$CHMOD_PATH" 700 "$DESTINATION_TRASH_PATH" 2>/dev/null ||
+                print_dmg_trash_error_and_exit "Could not secure the volume's Trash folder" "$DESTINATION_TRASH_PATH" 2
+        fi
+    fi
+
+    DISK_IMAGE_NAME="${CANONICAL_DISK_IMAGE_PATH##*/}"
+    DISK_IMAGE_STEM="${DISK_IMAGE_NAME%.*}"
+    DISK_IMAGE_EXTENSION="${DISK_IMAGE_NAME##*.}"
+    TRASHED_DISK_IMAGE_PATH="$DESTINATION_TRASH_PATH/$DISK_IMAGE_NAME"
+    TRASH_NAME_INDEX=2
+    while [ -e "$TRASHED_DISK_IMAGE_PATH" ] ||
+          [ -L "$TRASHED_DISK_IMAGE_PATH" ]; do
+        if [ "$TRASH_NAME_INDEX" -gt 9999 ]; then
+            print_dmg_trash_error_and_exit "Could not choose an available name in the Trash" "$DESTINATION_TRASH_PATH" 2
+        fi
+        TRASHED_DISK_IMAGE_PATH="$DESTINATION_TRASH_PATH/$DISK_IMAGE_STEM $TRASH_NAME_INDEX.$DISK_IMAGE_EXTENSION"
+        TRASH_NAME_INDEX=$((TRASH_NAME_INDEX + 1))
+    done
+
+    require_matching_disk_image_identity "$EXPECTED_DISK_IMAGE_IDENTITY"
+    MOVE_OUTPUT=$("$MV_PATH" "$CANONICAL_DISK_IMAGE_PATH" "$TRASHED_DISK_IMAGE_PATH" 2>&1)
+    MOVE_STATUS="$?"
+    if [ "$MOVE_STATUS" -ne 0 ] ||
+       [ -e "$CANONICAL_DISK_IMAGE_PATH" ] ||
+       [ -L "$CANONICAL_DISK_IMAGE_PATH" ] ||
+       [ ! -e "$TRASHED_DISK_IMAGE_PATH" ]; then
+        MOVE_MESSAGE=$(printf '%s\n' "$MOVE_OUTPUT" | first_non_empty_line)
+        if [ -z "$MOVE_MESSAGE" ]; then
+            MOVE_MESSAGE="Could not move the disk image to the Trash"
+        fi
+        print_dmg_trash_error_and_exit "$MOVE_MESSAGE" "$CANONICAL_DISK_IMAGE_PATH" 2
+    fi
+
+    print_dmg_trash_result "ok" "Disk image moved to Trash" "$TRASHED_DISK_IMAGE_PATH"
+    exit 0
+}
+
 # ---- app export commands ---------------------------------------------------
+
+xattr_is_confirmed_absent() {
+    local attribute_name="$1"
+    local item_path="$2"
+    local attribute_names=""
+
+    attribute_names=$("$XATTR_PATH" "$item_path" 2>/dev/null) || return 1
+    ! printf '%s\n' "$attribute_names" | "$GREP_PATH" -Fxq "$attribute_name"
+}
 
 sync_app_bundle_quarantine() {
     local source_path="$1"
@@ -978,40 +2269,97 @@ sync_app_bundle_quarantine() {
     local source_value=""
     local destination_value=""
 
-    if "$XATTR_PATH" -p com.apple.quarantine "$source_path" >/dev/null 2>&1; then
-        source_value=$("$XATTR_PATH" -px com.apple.quarantine "$source_path" 2>/dev/null) ||
-            return 1
-        destination_value=$("$XATTR_PATH" -px com.apple.quarantine "$destination_path" 2>/dev/null || true)
+    source_value=$("$XATTR_PATH" -px com.apple.quarantine "$source_path" 2>/dev/null)
+    local source_status="$?"
+    if [ "$source_status" -eq 0 ]; then
+        destination_value=$("$XATTR_PATH" -px com.apple.quarantine "$destination_path" 2>/dev/null)
+        local destination_status="$?"
+        if [ "$destination_status" -ne 0 ]; then
+            xattr_is_confirmed_absent com.apple.quarantine "$destination_path" || return 1
+            destination_value=""
+        fi
         if [ "$destination_value" != "$source_value" ]; then
             "$XATTR_PATH" -wx com.apple.quarantine "$source_value" "$destination_path" 2>/dev/null ||
                 return 1
         fi
     else
-        "$XATTR_PATH" -d com.apple.quarantine "$destination_path" >/dev/null 2>&1 || true
+        # A missing attribute and an unreadable source both make `xattr -p`
+        # fail. Only treat it as absent after confirming that the source's
+        # extended-attribute list itself is readable.
+        xattr_is_confirmed_absent com.apple.quarantine "$source_path" || return 1
+        if "$XATTR_PATH" -px com.apple.quarantine "$destination_path" >/dev/null 2>&1; then
+            "$XATTR_PATH" -d com.apple.quarantine "$destination_path" >/dev/null 2>&1 || return 1
+        else
+            xattr_is_confirmed_absent com.apple.quarantine "$destination_path" || return 1
+        fi
     fi
 
-    if "$XATTR_PATH" -p com.apple.quarantine "$source_path" >/dev/null 2>&1; then
+    if [ "$source_status" -eq 0 ]; then
         destination_value=$("$XATTR_PATH" -px com.apple.quarantine "$destination_path" 2>/dev/null) ||
             return 1
         [ "$destination_value" = "$source_value" ]
         return
     fi
 
-    ! "$XATTR_PATH" -p com.apple.quarantine "$destination_path" >/dev/null 2>&1
+    xattr_is_confirmed_absent com.apple.quarantine "$destination_path"
 }
 
 preserve_app_bundle_provenance() {
     local source_path="$1"
     local destination_path="$2"
 
-    if ! "$XATTR_PATH" -p com.apple.provenance "$source_path" >/dev/null 2>&1; then
-        return 0
+    if "$XATTR_PATH" -p com.apple.provenance "$source_path" >/dev/null 2>&1; then
+        # macOS treats provenance as protected metadata and assigns a new value
+        # to a copied app. Its opaque value is not writable like an ordinary
+        # xattr, so preserve and verify presence rather than its source token.
+        "$XATTR_PATH" -p com.apple.provenance "$destination_path" >/dev/null 2>&1
+        return
     fi
 
-    # macOS treats provenance as protected metadata and assigns a new value to
-    # a copied app. Its opaque value is not writable like an ordinary xattr, so
-    # preserve and verify the presence of the flag rather than its source token.
-    "$XATTR_PATH" -p com.apple.provenance "$destination_path" >/dev/null 2>&1
+    xattr_is_confirmed_absent com.apple.provenance "$source_path"
+}
+
+mark_app_bundle_as_user_installed() {
+    local app_path="$1"
+    local quarantine_value=""
+    local quarantine_status=0
+    local quarantine_flags=""
+    local installed_flags=""
+    local installed_value=""
+    local verified_value=""
+
+    quarantine_value=$("$XATTR_PATH" -p com.apple.quarantine "$app_path" 2>/dev/null)
+    quarantine_status="$?"
+    if [ "$quarantine_status" -ne 0 ]; then
+        xattr_is_confirmed_absent com.apple.quarantine "$app_path"
+        return
+    fi
+
+    quarantine_flags="${quarantine_value%%;*}"
+    if [ "${#quarantine_flags}" -ne 4 ]; then
+        return 1
+    fi
+    case "$quarantine_flags" in
+    *[!0-9a-fA-F]*)
+        return 1
+        ;;
+    esac
+
+    # Finder records an explicit user move by setting the 0x0100
+    # do-not-translocate bit while retaining the download history. Install App
+    # is an equivalent user-approved action, so preserve every other field and
+    # add only that bit instead of deleting quarantine metadata.
+    installed_flags=$(printf '%04x' "$((16#$quarantine_flags | 16#0100))") ||
+        return 1
+    installed_value="${installed_flags};${quarantine_value#*;}"
+    if [ "$installed_value" != "$quarantine_value" ]; then
+        "$XATTR_PATH" -w com.apple.quarantine "$installed_value" "$app_path" 2>/dev/null ||
+            return 1
+    fi
+
+    verified_value=$("$XATTR_PATH" -p com.apple.quarantine "$app_path" 2>/dev/null) ||
+        return 1
+    [ "$verified_value" = "$installed_value" ]
 }
 
 copy_app_bundle_preserving_metadata() {
@@ -1049,9 +2397,12 @@ copy_app_bundle_preserving_metadata() {
 }
 
 # Export commands reserve one destination at a time, build the complete result
-# in a hidden sibling, and publish it with one no-overwrite rename. The lock
-# file lives beside the output so callers with different sandbox temp folders
-# still coordinate. Cleanup removes only staging owned by this process.
+# in a hidden sibling, and publish it with one no-overwrite rename. Stable lock
+# inodes live in macOS's explicit per-user temporary directory so the main app,
+# its CLI, and extension handoffs share one lock namespace even if their
+# inherited TMPDIR values differ. They are never unlinked, because replacing a
+# locked inode would allow two writers to hold different locks for the same
+# destination. Cleanup removes only staging owned by this process.
 cleanup_export_transaction() {
     if [ -n "${EXPORT_STAGING_ROOT:-}" ] && [ -d "$EXPORT_STAGING_ROOT" ]; then
         "$RM_PATH" -rf "$EXPORT_STAGING_ROOT" 2>/dev/null || true
@@ -1060,7 +2411,6 @@ cleanup_export_transaction() {
     EXPORT_STAGED_OUTPUT_PATH=""
 
     if [ "${EXPORT_LOCK_HELD:-false}" = "true" ]; then
-        "$RM_PATH" -f "$EXPORT_LOCK_PATH" 2>/dev/null || true
         exec 9>&-
         EXPORT_LOCK_HELD="false"
     fi
@@ -1070,6 +2420,9 @@ begin_export_transaction() {
     local existing_output_message="$1"
     local normalized_output_path=""
     local lock_key=""
+    local lock_parent=""
+    local lock_root=""
+    local user_id=""
     local lock_open_status=0
     local lock_status=0
 
@@ -1086,7 +2439,52 @@ begin_export_transaction() {
         return 1
     fi
 
-    EXPORT_LOCK_PATH="$CANONICAL_OUTPUT_PARENT/.${SCRIPT_NAME}.export-${lock_key}.lock"
+    if ! command_exists "$MKDIR_PATH" || ! command_exists "$CHMOD_PATH"; then
+        EXPORT_TRANSACTION_ERROR="Required export locking tools are not available"
+        return 1
+    fi
+    if command_exists "$GETCONF_PATH"; then
+        lock_parent=$("$GETCONF_PATH" DARWIN_USER_TEMP_DIR 2>/dev/null || true)
+    fi
+    if [ -n "$lock_parent" ] && [ -d "$lock_parent" ]; then
+        lock_parent=$(canonical_app_path "$lock_parent")
+        lock_root="$lock_parent/${SCRIPT_NAME}.locks"
+    else
+        command_exists "$ID_PATH" || {
+            EXPORT_TRANSACTION_ERROR="Could not identify the current user for export locking"
+            return 1
+        }
+        user_id=$("$ID_PATH" -u 2>/dev/null || true)
+        lock_parent=$(canonical_app_path "/tmp")
+        if [ -z "$user_id" ] ||
+           ! printf '%s\n' "$user_id" | "$GREP_PATH" -Eq '^[0-9]+$'; then
+            EXPORT_TRANSACTION_ERROR="Could not identify the current user for export locking"
+            return 1
+        fi
+        lock_root="$lock_parent/${SCRIPT_NAME}.${user_id}.locks"
+    fi
+    if [ -z "$lock_parent" ]; then
+        EXPORT_TRANSACTION_ERROR="Could not locate the private temporary directory"
+        return 1
+    fi
+    if [ -L "$lock_root" ]; then
+        EXPORT_TRANSACTION_ERROR="The export lock directory is not valid"
+        return 1
+    fi
+    "$MKDIR_PATH" -p "$lock_root" 2>/dev/null || {
+        EXPORT_TRANSACTION_ERROR="Could not create the export lock directory"
+        return 1
+    }
+    "$CHMOD_PATH" 700 "$lock_root" 2>/dev/null || {
+        EXPORT_TRANSACTION_ERROR="Could not secure the export lock directory"
+        return 1
+    }
+    if [ "$(canonical_app_path "$lock_root")" != "$lock_root" ]; then
+        EXPORT_TRANSACTION_ERROR="Could not validate the export lock directory"
+        return 1
+    fi
+
+    EXPORT_LOCK_PATH="$lock_root/export-${lock_key}.lock"
     { exec 9>>"$EXPORT_LOCK_PATH"; } 2>/dev/null
     lock_open_status="$?"
     if [ "$lock_open_status" -ne 0 ]; then
@@ -1167,6 +2565,7 @@ print_app_copy_error_and_exit() {
 }
 
 cmd_copy_app() {
+    local prepare_for_installation="${3:-false}"
     command_exists "$DITTO_PATH" || print_app_copy_error_and_exit "ditto not found" "$DITTO_PATH" 3
     command_exists "$MKTEMP_PATH" || print_app_copy_error_and_exit "mktemp not found" "$MKTEMP_PATH" 3
     command_exists "$CKSUM_PATH" || print_app_copy_error_and_exit "cksum not found" "$CKSUM_PATH" 3
@@ -1213,6 +2612,10 @@ cmd_copy_app() {
     if ! copy_app_bundle_preserving_metadata "$CANONICAL_APP_PATH" "$EXPORT_STAGED_OUTPUT_PATH"; then
         print_app_copy_error_and_exit "$APP_COPY_ERROR" "$CANONICAL_OUTPUT_PATH" 2
     fi
+    if [ "$prepare_for_installation" = "true" ] &&
+       ! mark_app_bundle_as_user_installed "$EXPORT_STAGED_OUTPUT_PATH"; then
+        print_app_copy_error_and_exit "Could not record the user-approved app installation" "$CANONICAL_OUTPUT_PATH" 2
+    fi
     if ! publish_staged_export "App bundle output already exists"; then
         print_app_copy_error_and_exit "$EXPORT_TRANSACTION_ERROR" "$CANONICAL_OUTPUT_PATH" 2
     fi
@@ -1220,9 +2623,81 @@ cmd_copy_app() {
         print_app_copy_error_and_exit "The copied app bundle was not found after publication" "$CANONICAL_OUTPUT_PATH" 2
     fi
 
-    print_app_copy_result "ok" "App bundle copied with security metadata preserved" "$CANONICAL_OUTPUT_PATH"
+    if [ "$prepare_for_installation" = "true" ]; then
+        print_app_copy_result "ok" "App bundle prepared for installation with security metadata preserved" "$CANONICAL_OUTPUT_PATH"
+    else
+        print_app_copy_result "ok" "App bundle copied with security metadata preserved" "$CANONICAL_OUTPUT_PATH"
+    fi
     cleanup_app_copy
     trap - EXIT HUP INT TERM
+    exit 0
+}
+
+print_app_install_result() {
+    print_section "app_install"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "status" "$1"
+    print_kv "message" "$(escape_value "${2:-}")"
+    if [ "${3:-}" != "" ]; then
+        print_kv "output_path" "$(escape_value "$3")"
+    fi
+}
+
+print_app_install_error_and_exit() {
+    print_app_install_result "error" "$1" "${2:-}"
+    exit "${3:-2}"
+}
+
+cmd_finalize_installed_app() {
+    command_exists "$STAT_PATH" || print_app_install_error_and_exit "stat not found" "$STAT_PATH" 3
+    command_exists "$XATTR_PATH" || print_app_install_error_and_exit "xattr not found" "$XATTR_PATH" 3
+
+    local app_path="$1"
+    local expected_identity="$2"
+    if [ -L "$app_path" ]; then
+        print_app_install_error_and_exit "Installed app cannot be a symbolic link" "$app_path" 2
+    fi
+    if [ ! -d "$app_path" ] || ! path_has_extension "$app_path" "app"; then
+        print_app_install_error_and_exit "Installed app was not found" "$app_path" 2
+    fi
+
+    local canonical_app_path_value=""
+    local canonical_parent_path=""
+    local canonical_user_applications_path=""
+    canonical_app_path_value=$(canonical_app_path "$app_path")
+    canonical_parent_path=$(canonical_app_path "${canonical_app_path_value%/*}")
+    if [ -d "${HOME}/Applications" ]; then
+        canonical_user_applications_path=$(canonical_app_path "${HOME}/Applications")
+    fi
+    if [ "$canonical_parent_path" != "/Applications" ] &&
+       { [ -z "$canonical_user_applications_path" ] ||
+         [ "$canonical_parent_path" != "$canonical_user_applications_path" ]; }; then
+        print_app_install_error_and_exit "Installed app must be directly inside an Applications folder" "$canonical_app_path_value" 2
+    fi
+
+    case "$expected_identity" in
+    ""|*[!0-9:]*|:*|*:|*:*:*)
+        print_app_install_error_and_exit "Installed app identity is invalid" "$canonical_app_path_value" 2
+        ;;
+    esac
+
+    local current_identity=""
+    current_identity=$("$STAT_PATH" -f '%d:%i' "$canonical_app_path_value" 2>/dev/null) ||
+        print_app_install_error_and_exit "Could not verify the installed app identity" "$canonical_app_path_value" 2
+    if [ "$current_identity" != "$expected_identity" ]; then
+        print_app_install_error_and_exit "Installed app changed before its launch state could be finalized" "$canonical_app_path_value" 2
+    fi
+
+    if ! mark_app_bundle_as_user_installed "$canonical_app_path_value"; then
+        print_app_install_error_and_exit "Could not record the user-approved app installation" "$canonical_app_path_value" 2
+    fi
+    current_identity=$("$STAT_PATH" -f '%d:%i' "$canonical_app_path_value" 2>/dev/null) ||
+        print_app_install_error_and_exit "Could not verify the finalized app identity" "$canonical_app_path_value" 2
+    if [ "$current_identity" != "$expected_identity" ]; then
+        print_app_install_error_and_exit "Installed app changed while its launch state was finalized" "$canonical_app_path_value" 2
+    fi
+
+    print_app_install_result "ok" "App installation launch state finalized" "$canonical_app_path_value"
     exit 0
 }
 
@@ -1475,7 +2950,8 @@ query_tcc_db() {
             COALESCE(CAST(indirect_object_identifier AS TEXT), ''),
             COALESCE(CAST(auth_value AS TEXT), ''),
             COALESCE(CAST(auth_reason AS TEXT), ''),
-            COALESCE(CAST(last_modified AS TEXT), '')
+            COALESCE(CAST(last_modified AS TEXT), ''),
+            COALESCE(hex(csreq), '')
         FROM access
         WHERE ('$SQL_BUNDLE_ID' != '' AND client = '$SQL_BUNDLE_ID' AND client_type = 0)
            OR ('$SQL_EXECUTABLE_PATH' != '' AND client = '$SQL_EXECUTABLE_PATH' AND client_type = 1)
@@ -1495,6 +2971,7 @@ query_tcc_db() {
                 COALESCE(CAST(client_type AS TEXT), ''),
                 '',
                 COALESCE(CAST(allowed AS TEXT), ''),
+                '',
                 '',
                 ''
             FROM access
@@ -1528,7 +3005,7 @@ query_tcc_db() {
     RECORD_COUNT=$(printf '%s\n' "$SQLITE_OUTPUT" | "$WC_PATH" -l | "$TR_PATH" -d ' ')
     print_kv "records" "$RECORD_COUNT"
 
-    printf '%s\n' "$SQLITE_OUTPUT" | while IFS="$SQLITE_SEPARATOR" read -r service client client_type indirect_object_identifier auth_value auth_reason last_modified; do
+    printf '%s\n' "$SQLITE_OUTPUT" | while IFS="$SQLITE_SEPARATOR" read -r service client client_type indirect_object_identifier auth_value auth_reason last_modified csreq_hex; do
         print_section "tcc_record"
         print_kv "scope" "$DB_SCOPE"
         print_kv "service" "$(escape_value "$service")"
@@ -1538,6 +3015,7 @@ query_tcc_db() {
         print_kv "auth_value" "$(escape_value "$auth_value")"
         print_kv "auth_reason" "$(escape_value "$auth_reason")"
         print_kv "last_modified" "$(escape_value "$last_modified")"
+        print_kv "csreq_hex" "$(escape_value "$csreq_hex")"
     done
 }
 
@@ -1599,6 +3077,12 @@ open-main-app)
     fi
     cmd_open_main_app "$TARGET"
     ;;
+open-with-app)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_open_with_app "$TARGET" "$3"
+    ;;
 extract-dmg-app)
     if [ "$#" -ne 3 ]; then
         print_usage_error
@@ -1627,7 +3111,31 @@ copy-app)
     if [ "$#" -ne 3 ]; then
         print_usage_error
     fi
-    cmd_copy_app "$TARGET" "$3"
+    cmd_copy_app "$TARGET" "$3" false
+    ;;
+copy-app-for-installation)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_copy_app "$TARGET" "$3" true
+    ;;
+finalize-installed-app)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_finalize_installed_app "$TARGET" "$3"
+    ;;
+disk-image-identity)
+    if [ "$#" -ne 2 ]; then
+        print_usage_error
+    fi
+    cmd_disk_image_identity "$TARGET"
+    ;;
+trash-disk-image)
+    if [ "$#" -ne 3 ]; then
+        print_usage_error
+    fi
+    cmd_trash_disk_image "$TARGET" "$3"
     ;;
 *)
     print_usage_error
