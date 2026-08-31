@@ -28,6 +28,12 @@
 #       databases requires the user to have granted App Trust Preview Full Disk
 #       Access (the script inherits that authorization).
 #
+#   AppTrustPreviewInspect quarantine-history  UUID [UUID ...]
+#       Performs a read-only lookup of quarantine event identifiers in the
+#       current user's LaunchServices download history. Missing events are
+#       reported as missing history, never as proof that an item was not
+#       downloaded.
+#
 #   AppTrustPreviewInspect extract-dmg-app  /path/to/file.dmg  /path/to/app/tmp
 #       Mounts a disk image read-only, copies the first top-level .app bundle to
 #       the app container's temporary directory, then detaches the image. This
@@ -94,7 +100,7 @@ set -u
 set -o pipefail
 
 readonly SCRIPT_NAME="AppTrustPreviewInspect"
-readonly SCRIPT_VERSION="27"
+readonly SCRIPT_VERSION="28"
 readonly SPCTL_PATH="/usr/sbin/spctl"
 readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
 readonly XAR_PATH="/usr/bin/xar"
@@ -154,6 +160,7 @@ readonly MAX_PACKAGE_TOTAL_SCRIPT_BYTES=1048576
 
 readonly SYSTEM_TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 readonly USER_TCC_DB="${HOME}/Library/Application Support/com.apple.TCC/TCC.db"
+readonly USER_QUARANTINE_DB="${HOME}/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2"
 readonly MAIN_APP_PATH="/Applications/App Trust Preview.app"
 readonly MAIN_APP_BUNDLE_ID="com.apptrustpreview.app"
 readonly MAIN_APP_CLI_PATH="${MAIN_APP_PATH}/Contents/MacOS/App Trust Preview"
@@ -218,6 +225,7 @@ print_help() {
         "Internal helper commands" \
         "  $SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg" \
         "  $SCRIPT_NAME permissions /path/to/App.app" \
+        "  $SCRIPT_NAME quarantine-history UUID [UUID ...]" \
         "  $SCRIPT_NAME open-main-app /path/to/target" \
         "  $SCRIPT_NAME open-with-app /path/to/Viewer.app /path/to/target" \
         "  $SCRIPT_NAME extract-dmg-app /path/to/file.dmg /path/to/app/tmp" \
@@ -284,7 +292,7 @@ extract_bundle_executable() {
 
 print_usage_error() {
     print_section "error"
-    print_kv "error" "Expected: <inspect|permissions|open-main-app> /path/to/target, open-with-app /path/to/Viewer.app /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, detach-dmg-mounts /path/to/app/tmp, create-app-dmg /path/to/App.app /path/to/output.dmg, create-app-zip /path/to/App.app /path/to/output.zip, copy-app or copy-app-for-installation /path/to/App.app /path/to/output.app, finalize-installed-app /Applications/App.app device:inode, disk-image-identity /path/to/file.dmg, or trash-disk-image /path/to/file.dmg device:inode:size:mtime.ns:ctime.ns"
+    print_kv "error" "Expected: <inspect|permissions|open-main-app> /path/to/target, quarantine-history UUID [UUID ...], open-with-app /path/to/Viewer.app /path/to/target, extract-dmg-app /path/to/file.dmg /path/to/app/tmp, detach-dmg-mounts /path/to/app/tmp, create-app-dmg /path/to/App.app /path/to/output.dmg, create-app-zip /path/to/App.app /path/to/output.zip, copy-app or copy-app-for-installation /path/to/App.app /path/to/output.app, finalize-installed-app /Applications/App.app device:inode, disk-image-identity /path/to/file.dmg, or trash-disk-image /path/to/file.dmg device:inode:size:mtime.ns:ctime.ns"
     print_kv "usage" "$SCRIPT_NAME inspect /path/to/App.app|tool|file.pkg|file.dmg"
     print_kv "notice" "$SCRIPT_NAME is an internal helper and does not provide all App Trust Preview features"
     print_kv "cli_help" "\"$MAIN_APP_CLI_PATH\" --help"
@@ -3037,6 +3045,111 @@ cmd_permissions() {
     exit 0
 }
 
+is_quarantine_event_identifier() {
+    [[ "${1:-}" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
+}
+
+cmd_quarantine_history() {
+    command_exists "$SQLITE3_PATH" || print_error_and_exit "sqlite3 not found" "$SQLITE3_PATH" 3
+
+    if [ "$#" -lt 1 ] || [ "$#" -gt 64 ]; then
+        print_error_and_exit "Expected between 1 and 64 quarantine event identifiers" "" 2
+    fi
+
+    SQL_IDENTIFIERS=""
+    for identifier in "$@"; do
+        if ! is_quarantine_event_identifier "$identifier"; then
+            print_error_and_exit "Invalid quarantine event identifier" "$identifier" 2
+        fi
+        identifier=$(printf '%s' "$identifier" | "$TR_PATH" '[:lower:]' '[:upper:]')
+        quoted_identifier=$(sql_quote_literal "$identifier")
+        if [ -n "$SQL_IDENTIFIERS" ]; then
+            SQL_IDENTIFIERS="$SQL_IDENTIFIERS,"
+        fi
+        SQL_IDENTIFIERS="${SQL_IDENTIFIERS}'${quoted_identifier}'"
+    done
+
+    print_section "quarantine_history_db"
+    print_kv "script_version" "$SCRIPT_VERSION"
+    print_kv "path" "$(escape_value "$USER_QUARANTINE_DB")"
+    if [ ! -f "$USER_QUARANTINE_DB" ]; then
+        print_kv "exists" "false"
+        print_kv "readable" "false"
+        print_kv "records" "0"
+        print_section "done"
+        print_kv "status" "ok"
+        exit 0
+    fi
+    print_kv "exists" "true"
+
+    SQL_QUERY="
+        SELECT
+            COALESCE(CAST(LSQuarantineEventIdentifier AS TEXT), ''),
+            CASE
+                WHEN typeof(LSQuarantineTimeStamp) IN ('integer', 'real')
+                THEN substr(CAST(LSQuarantineTimeStamp AS TEXT), 1, 128)
+                ELSE ''
+            END,
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineAgentBundleIdentifier AS TEXT), ''), 1, 4096) AS BLOB)),
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineAgentName AS TEXT), ''), 1, 4096) AS BLOB)),
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineDataURLString AS TEXT), ''), 1, 4096) AS BLOB)),
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineSenderName AS TEXT), ''), 1, 4096) AS BLOB)),
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineSenderAddress AS TEXT), ''), 1, 4096) AS BLOB)),
+            CASE
+                WHEN typeof(LSQuarantineTypeNumber) IN ('integer', 'real')
+                THEN substr(CAST(LSQuarantineTypeNumber AS TEXT), 1, 64)
+                ELSE ''
+            END,
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineOriginTitle AS TEXT), ''), 1, 4096) AS BLOB)),
+            hex(CAST(substr(COALESCE(CAST(LSQuarantineOriginURLString AS TEXT), ''), 1, 4096) AS BLOB))
+        FROM LSQuarantineEvent
+        WHERE LSQuarantineEventIdentifier COLLATE NOCASE IN ($SQL_IDENTIFIERS)
+        ORDER BY LSQuarantineTimeStamp DESC
+        LIMIT 64;
+    "
+
+    SQLITE_OUTPUT=$("$SQLITE3_PATH" -readonly -cmd ".timeout 1000" -separator "$SQLITE_SEPARATOR" "$USER_QUARANTINE_DB" "$SQL_QUERY" 2>&1)
+    SQLITE_STATUS="$?"
+    if [ "$SQLITE_STATUS" -ne 0 ]; then
+        print_kv "readable" "false"
+        print_kv "records" "0"
+        print_section "quarantine_history_db_error"
+        print_kv "sqlite_exit_code" "$SQLITE_STATUS"
+        print_kv "message_b64" "$(base64_value "$SQLITE_OUTPUT")"
+        print_section "done"
+        print_kv "status" "ok"
+        exit 0
+    fi
+
+    print_kv "readable" "true"
+    if [ -z "$SQLITE_OUTPUT" ]; then
+        print_kv "records" "0"
+        print_section "done"
+        print_kv "status" "ok"
+        exit 0
+    fi
+
+    RECORD_COUNT=$(printf '%s\n' "$SQLITE_OUTPUT" | "$WC_PATH" -l | "$TR_PATH" -d ' ')
+    print_kv "records" "$RECORD_COUNT"
+    printf '%s\n' "$SQLITE_OUTPUT" | while IFS="$SQLITE_SEPARATOR" read -r identifier timestamp agent_bundle_identifier_hex agent_name_hex data_url_hex sender_name_hex sender_address_hex type_number origin_title_hex origin_url_hex; do
+        print_section "quarantine_history_event"
+        print_kv "identifier" "$(escape_value "$identifier")"
+        print_kv "timestamp" "$(escape_value "$timestamp")"
+        print_kv "agent_bundle_identifier_hex" "$agent_bundle_identifier_hex"
+        print_kv "agent_name_hex" "$agent_name_hex"
+        print_kv "data_url_hex" "$data_url_hex"
+        print_kv "sender_name_hex" "$sender_name_hex"
+        print_kv "sender_address_hex" "$sender_address_hex"
+        print_kv "type_number" "$(escape_value "$type_number")"
+        print_kv "origin_title_hex" "$origin_title_hex"
+        print_kv "origin_url_hex" "$origin_url_hex"
+    done
+
+    print_section "done"
+    print_kv "status" "ok"
+    exit 0
+}
+
 # ---- entry point -----------------------------------------------------------
 
 case "${1:-}" in
@@ -3070,6 +3183,10 @@ permissions)
         print_usage_error
     fi
     cmd_permissions "$TARGET"
+    ;;
+quarantine-history)
+    shift
+    cmd_quarantine_history "$@"
     ;;
 open-main-app)
     if [ "$#" -ne 2 ]; then
