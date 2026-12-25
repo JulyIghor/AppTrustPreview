@@ -100,7 +100,7 @@ set -u
 set -o pipefail
 
 readonly SCRIPT_NAME="AppTrustPreviewInspect"
-readonly SCRIPT_VERSION="28"
+readonly SCRIPT_VERSION="36"
 readonly SPCTL_PATH="/usr/sbin/spctl"
 readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
 readonly XAR_PATH="/usr/bin/xar"
@@ -174,17 +174,13 @@ print_section() {
 }
 
 escape_value() {
-    printf '%s' "${1:-}" | "$AWK_PATH" '
-        BEGIN { ORS = "" }
-        {
-            if (NR > 1) printf "\\n"
-            gsub(/\\/, "\\\\")
-            gsub(/=/, "\\=")
-            gsub(/\r/, "\\r")
-            gsub(/\t/, "\\t")
-            printf "%s", $0
-        }
-    '
+    local value="${1:-}"
+    value="${value//\\/\\\\}"
+    value="${value//=/\\=}"
+    value="${value//$'\n'/\\n}"
+    value="${value//$'\r'/\\r}"
+    value="${value//$'\t'/\\t}"
+    printf '%s' "$value"
 }
 
 base64_value() {
@@ -256,6 +252,19 @@ canonical_app_path() {
     cd "$1" 2>/dev/null && pwd -P
 }
 
+# Capture one newline-terminated path without allowing command substitution
+# to strip newline characters belonging to the actual filename.
+capture_path() {
+    local output_variable="$1"
+    shift
+    printf -v "$output_variable" '%s' ""
+    local captured_path
+    captured_path=$("$@" && printf '.') || return
+    captured_path="${captured_path%.}"
+    captured_path="${captured_path%$'\n'}"
+    printf -v "$output_variable" '%s' "$captured_path"
+}
+
 canonical_target_path() {
     TARGET_PATH="$1"
     if [ -d "$TARGET_PATH" ]; then
@@ -269,7 +278,7 @@ canonical_target_path() {
         TARGET_DIR="."
     fi
 
-    RESOLVED_DIR=$(cd "$TARGET_DIR" 2>/dev/null && pwd -P) || return
+    capture_path RESOLVED_DIR canonical_app_path "$TARGET_DIR" || return
     printf '%s/%s\n' "$RESOLVED_DIR" "$TARGET_BASE"
 }
 
@@ -278,7 +287,8 @@ path_has_extension() {
     local expected_extension="$2"
     local extension="${path##*.}"
 
-    extension=$(printf '%s' "$extension" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    extension=$(printf '%s' "$extension" | "$TR_PATH" '[:upper:]' '[:lower:]'; printf '.')
+    extension="${extension%.}"
     [ "$extension" = "$expected_extension" ]
 }
 
@@ -312,7 +322,7 @@ resolve_app_directory() {
     path_has_extension "$APP_PATH" "app" ||
         print_error_and_exit "Path is not an app bundle" "$APP_PATH" 2
 
-    CANONICAL_APP_PATH=$(canonical_app_path "$APP_PATH")
+    capture_path CANONICAL_APP_PATH canonical_app_path "$APP_PATH"
     if [ -z "$CANONICAL_APP_PATH" ]; then
         print_error_and_exit "Could not resolve app bundle path" "$APP_PATH" 2
     fi
@@ -345,6 +355,24 @@ print_app_section() {
     print_kv "executable_path" "$(escape_value "$EXECUTABLE_PATH")"
 }
 
+# Both shell entry points use this list. Keep it in sync with ATPPluginFormats.h.
+hosted_plugin_suffix() {
+    case "$1" in
+    *.ofx.bundle) printf '%s' 'ofx.bundle' ;;
+    *.component|*.vst3|*.vst|*.clap|*.aaxplugin|*.mdimporter|*.qlgenerator|*.saver|*.prefpane) printf '%s' "${1##*.}" ;;
+    esac
+}
+
+has_hosted_plugin_layout() {
+    [ -d "$1/Contents" ] && [ ! -L "$1/Contents" ] &&
+        [ -f "$1/Contents/Info.plist" ] && [ ! -L "$1/Contents/Info.plist" ] || return 1
+    if [ -e "$1/Contents/MacOS" ] || [ -L "$1/Contents/MacOS" ]; then
+        [ -d "$1/Contents/MacOS" ] && [ ! -L "$1/Contents/MacOS" ]
+    else
+        [ "$2" = ofx.bundle ] && [ -d "$1/Contents/MacOS-x86-64" ] && [ ! -L "$1/Contents/MacOS-x86-64" ]
+    fi
+}
+
 resolve_target_identity() {
     TARGET_PATH="$1"
 
@@ -352,7 +380,7 @@ resolve_target_identity() {
         print_error_and_exit "Path does not exist" "$TARGET_PATH" 2
     fi
 
-    CANONICAL_TARGET_PATH=$(canonical_target_path "$TARGET_PATH")
+    capture_path CANONICAL_TARGET_PATH canonical_target_path "$TARGET_PATH"
     if [ -z "$CANONICAL_TARGET_PATH" ]; then
         print_error_and_exit "Could not resolve target path" "$TARGET_PATH" 2
     fi
@@ -362,7 +390,16 @@ resolve_target_identity() {
     TARGET_KIND="executable"
     SPCTL_TYPE="execute"
 
-    LOWER_CANONICAL_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
+    LOWER_CANONICAL_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]'; printf '.')
+    LOWER_CANONICAL_TARGET_PATH="${LOWER_CANONICAL_TARGET_PATH%.}"
+    local plugin_suffix
+    plugin_suffix=$(hosted_plugin_suffix "$LOWER_CANONICAL_TARGET_PATH")
+    if [ -n "$plugin_suffix" ]; then
+        has_hosted_plugin_layout "$CANONICAL_TARGET_PATH" "$plugin_suffix" || print_error_and_exit "Target is not a macOS plug-in bundle" "$CANONICAL_TARGET_PATH" 2
+        TARGET_KIND="$plugin_suffix"
+        SPCTL_TYPE=""
+        return
+    fi
     case "$LOWER_CANONICAL_TARGET_PATH" in
     *.app)
         if [ ! -d "$CANONICAL_TARGET_PATH" ]; then
@@ -413,6 +450,7 @@ print_dmg_extract_result() {
     print_kv "status" "$1"
     print_kv "message" "$(escape_value "${2:-}")"
     print_kv "app_count" "${3:-0}"
+    print_kv "app_inventory_complete" "${5:-false}"
     if [ "${4:-}" != "" ]; then
         print_kv "app_path" "$(escape_value "$4")"
     fi
@@ -425,7 +463,9 @@ print_dmg_extract_error_and_exit() {
 
 top_level_app_bundle_paths() {
     SEARCH_ROOT="$1"
-    "$FIND_PATH" "$SEARCH_ROOT" -type d -iname "*.app" -prune -print 2>/dev/null | "$SORT_PATH"
+    # NUL records preserve every legal filename, including embedded LF,
+    # while keeping the existing lexicographic first-app selection.
+    "$FIND_PATH" "$SEARCH_ROOT" -type d -iname "*.app" -prune -print0 2>/dev/null
 }
 
 path_is_inside_or_equal() {
@@ -441,40 +481,41 @@ path_is_inside_or_equal() {
     esac
 }
 
-mounted_disk_image_points_under_root() {
-    ROOT_PATH="$1"
-    "$HDIUTIL_PATH" info -plist 2>/dev/null | "$AWK_PATH" '
-        /<key>mount-point<\/key>/ {
-            getline
-            gsub(/^[[:space:]]*<string>/, "")
-            gsub(/<\/string>[[:space:]]*$/, "")
-            gsub(/&amp;/, "\\&")
-            gsub(/&lt;/, "<")
-            gsub(/&gt;/, ">")
-            gsub(/&quot;/, "\"")
-            gsub(/&apos;/, "'\''")
-            print
-        }
-    ' | while IFS= read -r MOUNT_PATH; do
-        [ -n "$MOUNT_PATH" ] || continue
-        CANONICAL_MOUNT_PATH=$(canonical_app_path "$MOUNT_PATH") || continue
-        if path_is_inside_or_equal "$CANONICAL_MOUNT_PATH" "$ROOT_PATH"; then
-            printf '%s\n' "$CANONICAL_MOUNT_PATH"
-        fi
-    done
-}
-
-mount_point_from_attach_plist() {
+mount_points_from_plist() {
+    # hdiutil uses the standard XML plist serializer, which leaves filename
+    # LF characters inside string elements. Join the entire element before
+    # decoding it, then use NUL framing so those LF characters remain data.
     "$AWK_PATH" '
         /<key>mount-point<\/key>/ {
-            getline
+            if (getline <= 0 || $0 !~ /^[[:space:]]*<string>/) exit 1
             gsub(/^[[:space:]]*<string>/, "")
+            value = ""
+            while ($0 !~ /<\/string>[[:space:]]*$/) {
+                value = value $0 "\n"
+                if (getline <= 0) exit 1
+            }
             gsub(/<\/string>[[:space:]]*$/, "")
-            gsub(/&amp;/, "\\&")
-            print
-            exit
+            value = value $0
+            gsub(/&lt;/, "<", value)
+            gsub(/&gt;/, ">", value)
+            gsub(/&quot;/, "\"", value)
+            gsub(/&apos;/, "'\''", value)
+            # Decode ampersands last so literal entity text stays literal.
+            gsub(/&amp;/, "\\&", value)
+            printf "%s%c", value, 0
         }
     '
+}
+
+mounted_disk_image_points_under_root() {
+    ROOT_PATH="$1"
+    "$HDIUTIL_PATH" info -plist 2>/dev/null | mount_points_from_plist | while IFS= read -r -d '' MOUNT_PATH; do
+        [ -n "$MOUNT_PATH" ] || continue
+        capture_path CANONICAL_MOUNT_PATH canonical_app_path "$MOUNT_PATH" || continue
+        if path_is_inside_or_equal "$CANONICAL_MOUNT_PATH" "$ROOT_PATH"; then
+            printf '%s\0' "$CANONICAL_MOUNT_PATH"
+        fi
+    done
 }
 
 safe_temp_basename() {
@@ -1125,7 +1166,7 @@ print_package_signature_section() {
                 total_bytes = 0
                 truncated = 0
             }
-            /<x-signature[ >]/ {
+            /<(x-)?signature[ >]/ {
                 in_signature = 1
             }
             in_signature {
@@ -1168,7 +1209,7 @@ print_package_signature_section() {
                         }
                     }
                 }
-                if (line ~ /<\/x-signature>/) {
+                if (line ~ /<\/(x-)?signature>/) {
                     in_signature = 0
                 }
             }
@@ -1305,6 +1346,40 @@ print_package_info_section_from_expanded_dir() {
     print_kv "expand_status" "ok"
     print_kv "package_count" "$package_info_count"
     print_kv "truncated" "$package_info_truncated"
+
+    local component_file component_id receipt receipt_size component_index=0
+    while IFS= read -r component_file; do
+        [ -f "$component_file" ] || continue
+        [ "$component_index" -lt "$MAX_PACKAGE_INFO_FILES" ] || break
+        if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
+            print_kv "metadata_truncated" "true"
+            break
+        fi
+        component_id=$(package_info_attribute "$component_file" "identifier")
+        print_kv "component_install_location" "$(escape_value "$(package_info_attribute "$component_file" "install-location")")"
+        print_kv "component_identifier" "$(escape_value "$component_id")"
+        # The sandboxed report reader may not see /var/db/receipts. Look up
+        # only this exact component in the system-owned directory.
+        case "$component_id" in
+        ''|.|..|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*) ;;
+        *)
+            if [ "${#component_id}" -le 248 ] && [ -d /var/db/receipts ] && [ -x /var/db/receipts ]; then
+                receipt="/var/db/receipts/$component_id.plist"
+                if [ ! -L "$receipt" ]; then
+                    if receipt_size=$(LC_ALL=C "$STAT_PATH" -f '%z' "$receipt" 2>&1); then
+                        [ -f "$receipt" ] && [ -r "$receipt" ] || receipt_size=""
+                        if is_nonnegative_integer "$receipt_size" && [ "$receipt_size" -gt 0 ] && [ "$receipt_size" -le 4096 ]; then
+                            print_file_b64_kv "component_receipt_b64" "$receipt"
+                        fi
+                    else
+                        # Do not turn a sandbox denial or I/O error into "no receipt".
+                        case "$receipt_size" in *": No such file or directory") print_kv "component_receipt_absent" "true" ;; esac
+                    fi
+                fi
+            fi ;;
+        esac
+        component_index=$((component_index + 1))
+    done < "$package_info_list"
 
     if [ -n "$first_package_info" ] && [ -f "$first_package_info" ]; then
         package_info_size=$("$STAT_PATH" -f '%z' "$first_package_info" 2>/dev/null)
@@ -1722,6 +1797,9 @@ cmd_inspect() {
     print_target_section
     if [ "$TARGET_KIND" = "pkg" ]; then
         print_package_analysis_sections
+    elif [ -z "$SPCTL_TYPE" ]; then
+        print_section "notarization"
+        print_kv "notarization_status" "could_not_verify"
     else
         print_section "notarization"
 
@@ -1774,7 +1852,7 @@ resolve_fixed_main_app() {
         print_open_main_app_error_and_exit "App Trust Preview is not installed in /Applications" "$MAIN_APP_PATH" "$REPORTED_TARGET" 2
     fi
 
-    CANONICAL_MAIN_APP_PATH=$(canonical_app_path "$MAIN_APP_PATH")
+    capture_path CANONICAL_MAIN_APP_PATH canonical_app_path "$MAIN_APP_PATH"
     if [ "$CANONICAL_MAIN_APP_PATH" != "$MAIN_APP_PATH" ]; then
         print_open_main_app_error_and_exit "Could not resolve the fixed App Trust Preview app path" "$MAIN_APP_PATH" "$REPORTED_TARGET" 2
     fi
@@ -1801,7 +1879,7 @@ cmd_open_main_app() {
         print_open_main_app_error_and_exit "Target path does not exist" "" "$TARGET_PATH" 2
     fi
 
-    CANONICAL_TARGET_PATH=$(canonical_target_path "$TARGET_PATH")
+    capture_path CANONICAL_TARGET_PATH canonical_target_path "$TARGET_PATH"
     if [ -z "$CANONICAL_TARGET_PATH" ]; then
         print_open_main_app_error_and_exit "Could not resolve target path" "" "$TARGET_PATH" 2
     fi
@@ -1816,27 +1894,29 @@ cmd_open_main_app() {
         print_open_main_app_error_and_exit "Target does not have a usable parent folder" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
     fi
 
-    LOWER_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]')
-    case "$LOWER_TARGET_PATH" in
-    *.app)
+    LOWER_TARGET_PATH=$(printf '%s' "$CANONICAL_TARGET_PATH" | "$TR_PATH" '[:upper:]' '[:lower:]'; printf '.')
+    LOWER_TARGET_PATH="${LOWER_TARGET_PATH%.}"
+    local plugin_suffix
+    plugin_suffix=$(hosted_plugin_suffix "$LOWER_TARGET_PATH")
+    if [[ "$LOWER_TARGET_PATH" == *.app ]] || [ -n "$plugin_suffix" ]; then
         TARGET_MARKER_PATH="$CANONICAL_TARGET_PATH/Contents"
-        if [ ! -d "$TARGET_MARKER_PATH" ]; then
+        if [ -n "$plugin_suffix" ]; then
+            has_hosted_plugin_layout "$CANONICAL_TARGET_PATH" "$plugin_suffix" || print_open_main_app_error_and_exit "Target is not a macOS plug-in bundle" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
+        elif [ ! -d "$TARGET_MARKER_PATH" ]; then
             TARGET_MARKER_PATH="$CANONICAL_TARGET_PATH/Wrapper"
         fi
         if [ ! -d "$TARGET_PARENT_PATH" ] || [ ! -d "$TARGET_MARKER_PATH" ]; then
             print_open_main_app_error_and_exit "App target does not have a usable parent and inner bundle folder" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
         fi
         "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_MARKER_PATH" >/dev/null 2>&1
-        ;;
-    *)
+    else
         TARGET_TOKEN=$(base64url_value "$CANONICAL_TARGET_PATH")
         if [ -z "$TARGET_TOKEN" ]; then
             print_open_main_app_error_and_exit "Could not encode target path" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
         fi
         TARGET_ACTION_URL="apptrustpreview://open-file?target=$TARGET_TOKEN"
         "$OPEN_PATH" -a "$CANONICAL_MAIN_APP_PATH" "$TARGET_PARENT_PATH" "$TARGET_ACTION_URL" >/dev/null 2>&1
-        ;;
-    esac
+    fi
     OPEN_STATUS="$?"
     if [ "$OPEN_STATUS" -ne 0 ]; then
         print_open_main_app_error_and_exit "open could not launch App Trust Preview with the target" "$CANONICAL_MAIN_APP_PATH" "$CANONICAL_TARGET_PATH" 2
@@ -1870,8 +1950,8 @@ cmd_open_with_app() {
         print_open_with_app_error_and_exit "Target path does not exist" "$APPLICATION_PATH" "$TARGET_PATH" 2
     fi
 
-    CANONICAL_APPLICATION_PATH=$(canonical_app_path "$APPLICATION_PATH")
-    CANONICAL_TARGET_PATH=$(canonical_target_path "$TARGET_PATH")
+    capture_path CANONICAL_APPLICATION_PATH canonical_app_path "$APPLICATION_PATH"
+    capture_path CANONICAL_TARGET_PATH canonical_target_path "$TARGET_PATH"
     if [ -z "$CANONICAL_APPLICATION_PATH" ]; then
         print_open_with_app_error_and_exit "Could not resolve viewer application path" "$APPLICATION_PATH" "$TARGET_PATH" 2
     fi
@@ -1924,7 +2004,7 @@ cmd_extract_dmg_app() {
     path_has_extension "$DMG_PATH" "dmg" ||
         print_dmg_extract_error_and_exit "Target is not a disk image" 0 "" 2
 
-    CANONICAL_DMG_PATH=$(canonical_target_path "$DMG_PATH")
+    capture_path CANONICAL_DMG_PATH canonical_target_path "$DMG_PATH"
     if [ -z "$CANONICAL_DMG_PATH" ]; then
         print_dmg_extract_error_and_exit "Could not resolve disk image path" 0 "" 2
     fi
@@ -1933,7 +2013,7 @@ cmd_extract_dmg_app() {
         print_dmg_extract_error_and_exit "No extraction destination was provided" 0 "" 2
     fi
     "$MKDIR_PATH" -p "$DESTINATION_ROOT" 2>/dev/null || print_dmg_extract_error_and_exit "Could not create extraction destination" 0 "" 2
-    CANONICAL_DESTINATION_ROOT=$(canonical_app_path "$DESTINATION_ROOT")
+    capture_path CANONICAL_DESTINATION_ROOT canonical_app_path "$DESTINATION_ROOT"
     if [ -z "$CANONICAL_DESTINATION_ROOT" ]; then
         print_dmg_extract_error_and_exit "Could not resolve extraction destination" 0 "" 2
     fi
@@ -1941,14 +2021,16 @@ cmd_extract_dmg_app() {
     EXTRACTION_DIR="$CANONICAL_DESTINATION_ROOT/dmg-$RANDOM-$$"
     "$MKDIR_PATH" -p "$EXTRACTION_DIR" 2>/dev/null || print_dmg_extract_error_and_exit "Could not create extraction directory" 0 "" 2
     MOUNT_ROOT="$EXTRACTION_DIR/mount"
-    MOUNT_POINT=""
+    MOUNT_POINTS=()
+    INVENTORY_MOUNT_UNKNOWN=false
     EXTRACTION_KEEP="false"
     cleanup_dmg_mount() {
         DETACH_FAILED="false"
-        if [ -n "$MOUNT_POINT" ]; then
-            "$HDIUTIL_PATH" detach "$MOUNT_POINT" >/dev/null 2>&1 || "$HDIUTIL_PATH" detach -force "$MOUNT_POINT" >/dev/null 2>&1 || DETACH_FAILED="true"
-        fi
-        if [ "$DETACH_FAILED" = "true" ]; then
+        local i
+        for ((i=${#MOUNT_POINTS[@]}-1; i>=0; --i)); do
+            "$HDIUTIL_PATH" detach "${MOUNT_POINTS[i]}" >/dev/null 2>&1 || "$HDIUTIL_PATH" detach -force "${MOUNT_POINTS[i]}" >/dev/null 2>&1 || DETACH_FAILED="true"
+        done
+        if [ "$DETACH_FAILED" = "true" ] || [ "$INVENTORY_MOUNT_UNKNOWN" = true ]; then
             return
         fi
         if [ -n "$MOUNT_ROOT" ]; then
@@ -1962,45 +2044,75 @@ cmd_extract_dmg_app() {
     trap 'cleanup_dmg_mount; exit 130' HUP INT TERM
     "$MKDIR_PATH" -p "$MOUNT_ROOT" 2>/dev/null || print_dmg_extract_error_and_exit "Could not create mount directory" 0 "" 2
 
+    # A failed/interrupted attach can still leave a mounted volume behind.
+    # The owner will check the live mounts before removing an unconfirmed root.
+    INVENTORY_MOUNT_UNKNOWN=true
     ATTACH_OUTPUT=$("$HDIUTIL_PATH" attach -readonly -nobrowse -noautoopen -mountroot "$MOUNT_ROOT" -plist "$CANONICAL_DMG_PATH" 2>&1)
     ATTACH_STATUS="$?"
     if [ "$ATTACH_STATUS" -ne 0 ]; then
         print_dmg_extract_error_and_exit "Could not mount disk image" 0 "" 2
     fi
 
-    MOUNT_POINT=$(printf '%s\n' "$ATTACH_OUTPUT" | mount_point_from_attach_plist)
-    if [ -z "$MOUNT_POINT" ] || [ ! -d "$MOUNT_POINT" ]; then
+    MOUNT_LIST="$EXTRACTION_DIR/volumes"
+    if mount_points_from_plist <<< "$ATTACH_OUTPUT" > "$MOUNT_LIST"; then
+        INVENTORY_MOUNT_UNKNOWN=false
+    fi
+    while IFS= read -r -d '' POINT; do
+        if [ ! -d "$POINT" ] || ! capture_path POINT canonical_app_path "$POINT" ||
+            [[ "$POINT" != "$MOUNT_ROOT/"* ]]; then
+            INVENTORY_MOUNT_UNKNOWN=true
+            continue
+        fi
+        MOUNT_POINTS[${#MOUNT_POINTS[@]}]="$POINT"
+    done < "$MOUNT_LIST"
+    "$RM_PATH" -f "$MOUNT_LIST"
+    if [ "${#MOUNT_POINTS[@]}" -eq 0 ] || [ "$INVENTORY_MOUNT_UNKNOWN" = true ]; then
+        INVENTORY_MOUNT_UNKNOWN=true
         print_dmg_extract_error_and_exit "Could not find mounted disk image volume" 0 "" 2
     fi
 
-    APP_LIST=$(top_level_app_bundle_paths "$MOUNT_POINT")
-    APP_COUNT=$(printf '%s\n' "$APP_LIST" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    # Check every directory walk before sorting the combined inventory once.
+    # A partial walk cannot establish that an image contains no apps.
+    INVENTORY_FILE="$EXTRACTION_DIR/inventory"
+    for MOUNT_POINT in "${MOUNT_POINTS[@]}"; do
+        if ! top_level_app_bundle_paths "$MOUNT_POINT" >> "$INVENTORY_FILE"; then
+            print_dmg_extract_error_and_exit "Could not list app bundles in the disk image" 0 "" 2
+        fi
+    done
+    "$SORT_PATH" -z -o "$INVENTORY_FILE" "$INVENTORY_FILE" ||
+        print_dmg_extract_error_and_exit "Could not list app bundles in the disk image" 0 "" 2
+    RELATIVE_ROOT="$MOUNT_ROOT"
+    if [ "${#MOUNT_POINTS[@]}" -eq 1 ]; then RELATIVE_ROOT="${MOUNT_POINTS[0]}"; fi
+    APP_PATHS=()
+    while IFS= read -r -d '' APP_PATH; do
+        APP_PATHS[${#APP_PATHS[@]}]="$APP_PATH"
+    done < "$INVENTORY_FILE"
+    "$RM_PATH" -f "$INVENTORY_FILE"
+    APP_COUNT=${#APP_PATHS[@]}
     if [ "$APP_COUNT" -eq 0 ]; then
-        print_dmg_extract_result "error" "No app bundle was found in the disk image" "$APP_COUNT" ""
+        print_dmg_extract_result "error" "No app bundle was found in the disk image" "$APP_COUNT" "" true
         exit 2
     fi
 
-    FIRST_APP=$(printf '%s\n' "$APP_LIST" | "$AWK_PATH" 'NF { print; exit }')
+    FIRST_APP="${APP_PATHS[0]}"
     FIRST_APP_BASENAME=$(safe_temp_basename "${FIRST_APP##*/}")
     COPIED_APP="$EXTRACTION_DIR/$FIRST_APP_BASENAME"
 
     "$DITTO_PATH" "$FIRST_APP" "$COPIED_APP" 2>/dev/null
     DITTO_STATUS="$?"
     if [ "$DITTO_STATUS" -ne 0 ] || [ ! -d "$COPIED_APP" ]; then
-        print_dmg_extract_result "error" "Could not copy app bundle out of the disk image" "$APP_COUNT" ""
-        printf '%s\n' "$APP_LIST" | while IFS= read -r APP_PATH; do
-            [ -n "$APP_PATH" ] || continue
-            RELATIVE_APP_PATH="${APP_PATH#"$MOUNT_POINT"/}"
+        print_dmg_extract_result "error" "Could not copy app bundle out of the disk image" "$APP_COUNT" "" true
+        for APP_PATH in "${APP_PATHS[@]}"; do
+            RELATIVE_APP_PATH="${APP_PATH#"$RELATIVE_ROOT"/}"
             print_kv "app_relative_path" "$(escape_value "$RELATIVE_APP_PATH")"
         done
         exit 2
     fi
 
     EXTRACTION_KEEP="true"
-    print_dmg_extract_result "ok" "App bundle copied from disk image" "$APP_COUNT" "$COPIED_APP"
-    printf '%s\n' "$APP_LIST" | while IFS= read -r APP_PATH; do
-        [ -n "$APP_PATH" ] || continue
-        RELATIVE_APP_PATH="${APP_PATH#"$MOUNT_POINT"/}"
+    print_dmg_extract_result "ok" "App bundle copied from disk image" "$APP_COUNT" "$COPIED_APP" true
+    for APP_PATH in "${APP_PATHS[@]}"; do
+        RELATIVE_APP_PATH="${APP_PATH#"$RELATIVE_ROOT"/}"
         print_kv "app_relative_path" "$(escape_value "$RELATIVE_APP_PATH")"
     done
     exit 0
@@ -2035,20 +2147,26 @@ cmd_detach_dmg_mounts() {
         exit 0
     fi
 
-    CANONICAL_DESTINATION_ROOT=$(canonical_app_path "$DESTINATION_ROOT")
+    capture_path CANONICAL_DESTINATION_ROOT canonical_app_path "$DESTINATION_ROOT"
     if [ -z "$CANONICAL_DESTINATION_ROOT" ]; then
         print_dmg_detach_error_and_exit "Could not resolve extraction destination" 0 2
     fi
 
-    MOUNT_POINTS=$(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
-    MOUNT_COUNT=$(printf '%s\n' "$MOUNT_POINTS" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
-    printf '%s\n' "$MOUNT_POINTS" | "$SORT_PATH" -r | while IFS= read -r MOUNT_PATH; do
-        [ -n "$MOUNT_PATH" ] || continue
-        "$HDIUTIL_PATH" detach "$MOUNT_PATH" >/dev/null 2>&1 || "$HDIUTIL_PATH" detach -force "$MOUNT_PATH" >/dev/null 2>&1 || true
-    done
+    MOUNT_POINTS=()
+    while IFS= read -r -d '' MOUNT_PATH; do
+        MOUNT_POINTS[${#MOUNT_POINTS[@]}]="$MOUNT_PATH"
+    done < <(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT" | "$SORT_PATH" -rz)
+    MOUNT_COUNT=${#MOUNT_POINTS[@]}
+    if [ "$MOUNT_COUNT" -gt 0 ]; then
+        for MOUNT_PATH in "${MOUNT_POINTS[@]}"; do
+            "$HDIUTIL_PATH" detach "$MOUNT_PATH" >/dev/null 2>&1 || "$HDIUTIL_PATH" detach -force "$MOUNT_PATH" >/dev/null 2>&1 || true
+        done
+    fi
 
-    REMAINING_MOUNTS=$(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
-    REMAINING_COUNT=$(printf '%s\n' "$REMAINING_MOUNTS" | "$AWK_PATH" 'NF { count++ } END { print count + 0 }')
+    REMAINING_COUNT=0
+    while IFS= read -r -d '' MOUNT_PATH; do
+        REMAINING_COUNT=$((REMAINING_COUNT + 1))
+    done < <(mounted_disk_image_points_under_root "$CANONICAL_DESTINATION_ROOT")
     if [ "$REMAINING_COUNT" -gt 0 ]; then
         print_dmg_detach_error_and_exit "Could not detach all stale disk image mounts" "$REMAINING_COUNT" 2
     fi
@@ -2082,7 +2200,7 @@ resolve_disk_image_for_file_operation() {
     fi
     path_has_extension "$disk_image_path" "dmg" || return 1
 
-    CANONICAL_DISK_IMAGE_PATH=$(canonical_target_path "$disk_image_path")
+    capture_path CANONICAL_DISK_IMAGE_PATH canonical_target_path "$disk_image_path"
     [ -n "$CANONICAL_DISK_IMAGE_PATH" ] &&
         [ -f "$CANONICAL_DISK_IMAGE_PATH" ] &&
         [ ! -L "$CANONICAL_DISK_IMAGE_PATH" ]
@@ -2455,7 +2573,7 @@ begin_export_transaction() {
         lock_parent=$("$GETCONF_PATH" DARWIN_USER_TEMP_DIR 2>/dev/null || true)
     fi
     if [ -n "$lock_parent" ] && [ -d "$lock_parent" ]; then
-        lock_parent=$(canonical_app_path "$lock_parent")
+        capture_path lock_parent canonical_app_path "$lock_parent"
         lock_root="$lock_parent/${SCRIPT_NAME}.locks"
     else
         command_exists "$ID_PATH" || {
@@ -2463,7 +2581,7 @@ begin_export_transaction() {
             return 1
         }
         user_id=$("$ID_PATH" -u 2>/dev/null || true)
-        lock_parent=$(canonical_app_path "/tmp")
+        capture_path lock_parent canonical_app_path "/tmp"
         if [ -z "$user_id" ] ||
            ! printf '%s\n' "$user_id" | "$GREP_PATH" -Eq '^[0-9]+$'; then
             EXPORT_TRANSACTION_ERROR="Could not identify the current user for export locking"
@@ -2598,7 +2716,7 @@ cmd_copy_app() {
     if [ "$OUTPUT_PARENT" = "$OUTPUT_PATH" ]; then
         OUTPUT_PARENT="."
     fi
-    CANONICAL_OUTPUT_PARENT=$(canonical_app_path "$OUTPUT_PARENT")
+    capture_path CANONICAL_OUTPUT_PARENT canonical_app_path "$OUTPUT_PARENT"
     if [ -z "$CANONICAL_OUTPUT_PARENT" ] || [ ! -d "$CANONICAL_OUTPUT_PARENT" ]; then
         print_app_copy_error_and_exit "App bundle output folder does not exist" "$OUTPUT_PARENT" 2
     fi
@@ -2672,10 +2790,10 @@ cmd_finalize_installed_app() {
     local canonical_app_path_value=""
     local canonical_parent_path=""
     local canonical_user_applications_path=""
-    canonical_app_path_value=$(canonical_app_path "$app_path")
-    canonical_parent_path=$(canonical_app_path "${canonical_app_path_value%/*}")
+    capture_path canonical_app_path_value canonical_app_path "$app_path"
+    capture_path canonical_parent_path canonical_app_path "${canonical_app_path_value%/*}"
     if [ -d "${HOME}/Applications" ]; then
-        canonical_user_applications_path=$(canonical_app_path "${HOME}/Applications")
+        capture_path canonical_user_applications_path canonical_app_path "${HOME}/Applications"
     fi
     if [ "$canonical_parent_path" != "/Applications" ] &&
        { [ -z "$canonical_user_applications_path" ] ||
@@ -2750,7 +2868,7 @@ cmd_create_app_zip() {
     if [ "$OUTPUT_PARENT" = "$OUTPUT_PATH" ]; then
         OUTPUT_PARENT="."
     fi
-    CANONICAL_OUTPUT_PARENT=$(canonical_app_path "$OUTPUT_PARENT")
+    capture_path CANONICAL_OUTPUT_PARENT canonical_app_path "$OUTPUT_PARENT"
     if [ -z "$CANONICAL_OUTPUT_PARENT" ] || [ ! -d "$CANONICAL_OUTPUT_PARENT" ]; then
         print_zip_create_error_and_exit "ZIP output folder does not exist" "$OUTPUT_PARENT" 2
     fi
@@ -2849,7 +2967,7 @@ cmd_create_app_dmg() {
     if [ "$OUTPUT_PARENT" = "$OUTPUT_PATH" ]; then
         OUTPUT_PARENT="."
     fi
-    CANONICAL_OUTPUT_PARENT=$(canonical_app_path "$OUTPUT_PARENT")
+    capture_path CANONICAL_OUTPUT_PARENT canonical_app_path "$OUTPUT_PARENT"
     if [ -z "$CANONICAL_OUTPUT_PARENT" ] || [ ! -d "$CANONICAL_OUTPUT_PARENT" ]; then
         print_dmg_create_error_and_exit "Disk image output folder does not exist" "$OUTPUT_PARENT" 2
     fi
