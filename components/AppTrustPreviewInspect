@@ -96,7 +96,9 @@
 #       are validated and resolved before the fixed system open tool is used.
 #
 # Output is a line-based ATP_SECTION / key=value stream consumed by
-# ATPInspectorOutputParser. Inspection targets are read-only. DMG extraction
+# ATPInspectorOutputParser. In package_payload, files_tar_b64 contains the
+# base64-encoded C-locale bsdtar listing. Separate records before unescaping.
+# Inspection targets are read-only. DMG extraction
 # writes only into the caller-provided temp folder. App, ZIP, and DMG creation
 # write only to the caller-provided output path. Mount recovery only detaches
 # volumes. The explicit trash-disk-image command moves only a .dmg file after
@@ -106,9 +108,10 @@ set -u
 set -o pipefail
 
 readonly SCRIPT_NAME="AppTrustPreviewInspect"
-readonly SCRIPT_VERSION="37"
+readonly SCRIPT_VERSION="38"
 readonly SPCTL_PATH="/usr/sbin/spctl"
 readonly PKGUTIL_PATH="/usr/sbin/pkgutil"
+readonly TAR_PATH="/usr/bin/tar"
 readonly XAR_PATH="/usr/bin/xar"
 readonly HDIUTIL_PATH="/usr/bin/hdiutil"
 readonly DITTO_PATH="/usr/bin/ditto"
@@ -1236,76 +1239,57 @@ print_package_signature_section() {
     fi
 }
 
+# pkgutil --payload-files cannot distinguish an embedded LF from a separator.
+# macOS bsdtar -t escapes names (including literal backslashes) per entry.
+# Read only the checked archive descriptor, never a path from the listing.
+# This function runs in the bounded command's child, not the parent shell.
+list_package_payload_archives() {
+    local root="$1" member
+    shift
+    exec 2>/dev/null
+    ulimit -f "$((MAX_PACKAGE_PAYLOAD_OUTPUT_BYTES / 1024 + 1))" || return 1
+    for member in "$@"; do
+        open_package_member "$root" "$member" || return 1
+        LC_ALL=C "$TAR_PATH" -tf - <&8 || return 1
+        exec 8<&-
+    done
+}
+
 print_package_payload_section() {
-    local work_directory="$1"
-    local payload_output_file="$work_directory/payload-output"
-    local payload_limited_file="$work_directory/payload-limited"
-    local payload_count="0"
-    local payload_limited_count="0"
-    local payload_truncated="false"
-    local payload_status="ok"
-    local payload_error=""
+    local root="$1" work="$2" incomplete="$3"
+    local inventory="$work/payload-output" limited="$work/payload-limited"
+    local count=0 shown=0 truncated=false
+    shift 3
 
     print_section "package_payload"
-
-    if ! run_bounded_package_command "$payload_output_file" \
-        "$MAX_PACKAGE_PAYLOAD_OUTPUT_BYTES" \
-        "$PKGUTIL_PATH" --payload-files "$CANONICAL_TARGET_PATH"; then
-        payload_status="partial"
-        payload_truncated="true"
-        case "$BOUNDED_PACKAGE_COMMAND_FAILURE" in
-        timeout)
-            payload_error="Package payload listing exceeded the safe time limit"
-            ;;
-        output_limit)
-            payload_error="Package payload listing exceeded the safe output limit"
-            ;;
-        *)
-            payload_error="Package payload listing could not be captured safely"
-            ;;
-        esac
-    elif [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -ne 0 ]; then
-        print_kv "pkgutil_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
-        print_kv "status" "error"
-        print_file_b64_kv "error_b64" "$payload_output_file"
-        print_kv "file_count" "0"
-        print_kv "shown_file_count" "0"
-        print_kv "truncated" "false"
-        return
+    if [ "$#" -gt 0 ]; then
+        if run_bounded_package_command "$inventory" "$MAX_PACKAGE_PAYLOAD_OUTPUT_BYTES" \
+                list_package_payload_archives "$root" "$@" &&
+           [ "$BOUNDED_PACKAGE_COMMAND_STATUS" -eq 0 ] &&
+           count=$(LC_ALL=C "$AWK_PATH" 'END { print NR }' "$inventory") &&
+           is_nonnegative_integer "$count" && [ "$count" -gt 0 ] &&
+           LC_ALL=C "$HEAD_PATH" -n "$MAX_PACKAGE_PAYLOAD_FILES" < "$inventory" > "$limited"; then
+            shown="$count"
+            if [ "$shown" -gt "$MAX_PACKAGE_PAYLOAD_FILES" ]; then
+                shown="$MAX_PACKAGE_PAYLOAD_FILES"
+                truncated=true
+            fi
+            print_file_b64_kv "files_tar_b64" "$limited"
+        else
+            # No failed tool output or trailing path fragment is evidence.
+            incomplete=true
+            count=0
+        fi
     fi
-
-    print_kv "pkgutil_exit_code" "$BOUNDED_PACKAGE_COMMAND_STATUS"
-    payload_count=$(bounded_nonempty_line_count "$payload_output_file" "$MAX_PACKAGE_PAYLOAD_FILES")
-    case "$payload_count" in
-    ''|*[!0-9]*)
-        print_kv "status" "error"
-        print_kv "error" "Package payload listing could not be counted safely"
-        print_kv "file_count" "0"
-        print_kv "shown_file_count" "0"
-        print_kv "truncated" "false"
-        return
-        ;;
-    esac
-
-    "$AWK_PATH" -v max="$MAX_PACKAGE_PAYLOAD_FILES" \
-        'NF { count++; if (count <= max) print }' \
-        "$payload_output_file" > "$payload_limited_file" 2>/dev/null
-    payload_limited_count=$(bounded_nonempty_line_count "$payload_limited_file" "$MAX_PACKAGE_PAYLOAD_FILES")
-    case "$payload_limited_count" in
-    ''|*[!0-9]*) payload_limited_count="0" ;;
-    esac
-    if [ "$payload_count" -gt "$payload_limited_count" ]; then
-        payload_truncated="true"
+    if [ "$incomplete" = true ]; then
+        print_kv "status" "partial"
+        truncated=true
+    else
+        print_kv "status" "ok"
     fi
-
-    print_kv "status" "$payload_status"
-    if [ -n "$payload_error" ]; then
-        print_kv "error" "$(escape_value "$payload_error")"
-    fi
-    print_kv "file_count" "$payload_count"
-    print_kv "shown_file_count" "$payload_limited_count"
-    print_kv "truncated" "$payload_truncated"
-    print_file_b64_kv "files_b64" "$payload_limited_file"
+    print_kv "file_count" "$count"
+    print_kv "shown_file_count" "$shown"
+    print_kv "truncated" "$truncated"
 }
 
 # Keep one extra record to signal truncation. Drain find so pipefail still
@@ -1359,27 +1343,33 @@ open_package_member() {
     PACKAGE_MEMBER_SIZE="${opened##*:}"
 }
 
-print_package_info_section_from_expanded_dir() {
+print_package_info_and_payload_sections() {
     local expanded_directory="$1"
     local work_directory="$2"
     local package_info_list="$work_directory/package-info-files"
     local package_info_count="0"
     local metadata=""
     local package_info_truncated="false"
+    local payload_incomplete=false payload_member
+    # Build the archive argument list without joining or splitting paths.
+    shift 2
 
     print_section "package_info"
     if ! write_limited_package_paths "$package_info_list" "$expanded_directory" \
-            "$MAX_PACKAGE_INFO_FILES" -name PackageInfo ||
+            "$MAX_PACKAGE_INFO_FILES" -name PackageInfo \
+            ! -ipath '*/Scripts/*' ! -ipath '*/Resources/*' ||
        ! package_info_count=$(package_path_count < "$package_info_list") ||
        ! is_nonnegative_integer "$package_info_count"; then
         print_kv "expand_status" "partial"
         print_kv "expand_error" "Package metadata files could not be listed safely"
         print_kv "package_count" "0"
+        print_package_payload_section "$expanded_directory" "$work_directory" true
         return
     fi
 
     if [ "$package_info_count" -gt "$MAX_PACKAGE_INFO_FILES" ]; then
         package_info_truncated="true"
+        payload_incomplete=true
     fi
 
     print_kv "expand_status" "ok"
@@ -1392,17 +1382,27 @@ print_package_info_section_from_expanded_dir() {
         component_index=$((component_index + 1))
         if [ "$SECONDS" -ge "$PACKAGE_ANALYSIS_DEADLINE" ]; then
             print_kv "metadata_truncated" "true"
+            payload_incomplete=true
             break
         fi
         if ! open_package_member "$expanded_directory" "$component_file" ||
            ! metadata=$("$HEAD_PATH" -c "$MAX_PACKAGE_INFO_BYTES" <&8 2>/dev/null); then
             exec 8<&-
             print_kv "metadata_truncated" "true"
+            payload_incomplete=true
             continue
         fi
         exec 8<&-
         if [ "$PACKAGE_MEMBER_SIZE" -gt "$MAX_PACKAGE_INFO_BYTES" ]; then
             print_kv "metadata_truncated" "true"
+            payload_incomplete=true
+        fi
+        payload_member="${component_file%PackageInfo}Payload"
+        if [ -e "$expanded_directory/$payload_member" ] || [ -L "$expanded_directory/$payload_member" ]; then
+            set -- "$@" "$payload_member"
+        elif [[ "$metadata" == *'<payload'* && "$metadata" != *'numberOfFiles="0"'* ]]; then
+            # Script-only installers can legitimately omit the archive.
+            payload_incomplete=true
         fi
         component_id=$(package_info_attribute "$metadata" "identifier")
         location=$(package_info_attribute "$metadata" "install-location")
@@ -1436,6 +1436,32 @@ print_package_info_section_from_expanded_dir() {
             fi ;;
         esac
     done < "$package_info_list"
+
+    if [ -d "$CANONICAL_TARGET_PATH" ]; then
+        # Legacy bundles store their archives immediately under Contents.
+        local legacy_path
+        while IFS= read -r -d '' legacy_path; do
+            [ "${legacy_path%/*}" = "$expanded_directory/Contents" ] || continue
+            # A legacy bundle may also include a flat component descriptor.
+            if [ "$legacy_path" = "$expanded_directory/Contents/Payload" ] &&
+               [ -f "$expanded_directory/Contents/PackageInfo" ] &&
+               [ ! -L "$expanded_directory/Contents/PackageInfo" ]; then
+                continue
+            fi
+            case "${legacy_path##*/}" in
+                Archive.pax*|Payload)
+                    if [ "$#" -ge "$MAX_PACKAGE_INFO_FILES" ]; then
+                        payload_incomplete=true
+                        break
+                    fi
+                    set -- "$@" "Contents/${legacy_path##*/}" ;;
+            esac
+        done < "$work_directory/legacy-entry-list"
+    fi
+    if [ "$package_info_count" -eq 0 ] && [ "$#" -eq 0 ]; then
+        payload_incomplete=true
+    fi
+    print_package_payload_section "$expanded_directory" "$work_directory" "$payload_incomplete" "$@"
 }
 
 print_package_scripts_sections_from_expanded_dir() {
@@ -1508,6 +1534,11 @@ print_package_expansion_error_sections() {
     local message="$1"
     local output_file="${2:-}"
 
+    print_section "package_payload"
+    print_kv "status" "error"
+    print_kv "file_count" "0"
+    print_kv "shown_file_count" "0"
+    print_kv "truncated" "true"
     print_section "package_info"
     print_kv "expand_status" "error"
     print_kv "package_count" "0"
@@ -1664,12 +1695,6 @@ print_package_contents_sections() {
        ! command_exists "$DF_PATH" ||
        ! command_exists "$PKILL_PATH" ||
        ! command_exists "$SLEEP_PATH"; then
-        print_section "package_payload"
-        print_kv "status" "error"
-        print_kv "error" "Required package inspection tools are not available"
-        print_kv "file_count" "0"
-        print_kv "shown_file_count" "0"
-        print_kv "truncated" "false"
         print_package_expansion_error_sections "Required package inspection tools are not available"
         return
     fi
@@ -1684,13 +1709,11 @@ print_package_contents_sections() {
     PACKAGE_EXPAND_DIR="$physical_work_directory/expanded"
     PACKAGE_EXPAND_OUTPUT_FILE="$work_directory/expand-output"
 
-    print_package_payload_section "$work_directory"
-
     if [ -d "$CANONICAL_TARGET_PATH" ]; then
         if legacy_package_directory_is_safe \
             "$CANONICAL_TARGET_PATH" \
             "$work_directory"; then
-            print_package_info_section_from_expanded_dir \
+            print_package_info_and_payload_sections \
                 "$CANONICAL_TARGET_PATH" \
                 "$work_directory"
             print_package_scripts_sections_from_expanded_dir \
@@ -1721,7 +1744,7 @@ print_package_contents_sections() {
         return
     fi
 
-    print_package_info_section_from_expanded_dir \
+    print_package_info_and_payload_sections \
         "$PACKAGE_EXPAND_DIR" \
         "$work_directory"
     print_package_scripts_sections_from_expanded_dir \
